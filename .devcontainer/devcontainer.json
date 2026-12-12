@@ -1,7 +1,22 @@
 {
+    "name": "Veryl Codespace (Fork)",
     "image": "mcr.microsoft.com/devcontainers/universal:2",
     "features": {
         "ghcr.io/devcontainers/features/rust:1": {},
         "ghcr.io/veryl-lang/devcontainer-features/veryl:latest": {}
+    },
+    "postCreateCommand": "rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown && (command -v cargo-nextest >/dev/null 2>&1 || curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin) && (command -v verilator >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends verilator))",
+    "remoteEnv": {
+        "CARGO_INCREMENTAL": "1",
+        "CARGO_TERM_COLOR": "always"
+    },
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml",
+                "veryl-lang.veryl-vscode"
+            ]
+        }
     }
 }
