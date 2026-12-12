@@ -1,0 +1,70 @@
+name: fork-ci
+
+# Fork-only CI workflow living on Gokul-kannan-04/veryl:master.
+# Dispatch against any feature branch (`ref`) so PR branches stay free of
+# fork-only workflow files and compilation runs on GitHub instead of locally.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch name or SHA to check"
+        required: true
+        default: "master"
+        type: string
+      package:
+        description: "Optional Cargo package (e.g. veryl-ls, veryl). Blank = workspace"
+        required: false
+        default: ""
+        type: string
+      test_filter:
+        description: "Optional cargo test filter"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test (${{ inputs.ref }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt check
+        run: cargo fmt --all -- --check
+      - name: clippy (-D warnings)
+        run: |
+          set +e
+          if [ -n "${{ inputs.package }}" ]; then
+            cargo clippy --locked -p "${{ inputs.package }}" --all-targets -- -D warnings 2>&1 | tee clippy.log
+          else
+            cargo clippy --locked --all-targets -- -D warnings 2>&1 | tee clippy.log
+          fi
+          rc=${PIPESTATUS[0]}
+          grep -E "^error(\[E[0-9]+\])?:" clippy.log | head -30 | while IFS= read -r l; do echo "::error::$l"; done
+          exit $rc
+      - name: cargo test
+        run: |
+          set +e
+          if [ -n "${{ inputs.package }}" ]; then
+            cargo test --locked -p "${{ inputs.package }}" ${{ inputs.test_filter }} 2>&1 | tee test.log
+          else
+            cargo test --locked ${{ inputs.test_filter }} 2>&1 | tee test.log
+          fi
+          rc=${PIPESTATUS[0]}
+          grep -E "FAILED|failures:|panicked|assertion|error(\[E[0-9]+\])?:" test.log | head -30 | while IFS= read -r l; do echo "::error::$l"; done
+          exit $rc
