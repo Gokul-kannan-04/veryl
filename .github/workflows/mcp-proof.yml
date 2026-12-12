@@ -67,7 +67,7 @@ jobs:
         run: |
           python3 mcp_bench.py --veryl target/debug/veryl --root . --out mcp-token-report.md
           cat mcp-token-report.md >> "$GITHUB_STEP_SUMMARY"
-          grep -E "smaller|Overall|\| (cli|mcp)" mcp-token-report.md | while IFS= read -r l; do echo "::notice::$l"; done
+          grep -E "mcp-compact:|mcp-repair|Overall|\| hierarchy \| mcp-" mcp-token-report.md | while IFS= read -r l; do echo "::notice::$l"; done
       - name: Upload token report
         if: always()
         uses: actions/upload-artifact@v4
