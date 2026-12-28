@@ -454,7 +454,11 @@ pub fn build_inputs(
     while let Some((pid, m)) = stack.pop() {
         let id = node_parent.len() as u32;
         node_parent.push(pid);
-        node_path.push(format!("{}.{}", node_path[pid as usize], m.name));
+        node_path.push(format!(
+            "{}.{}",
+            node_path[pid as usize],
+            m.qualified_name()
+        ));
         add_vars(
             &m.variable_meta,
             id,
@@ -465,7 +469,7 @@ pub fn build_inputs(
             &mut comb_var,
             &mut ff_next_alias,
         );
-        for c in &m.children {
+        for c in m.children.iter() {
             stack.push((id, c));
         }
     }
@@ -545,6 +549,7 @@ pub(crate) fn has_side_effects(s: &ProtoStatement) -> bool {
         ProtoStatement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
+        ProtoStatement::HierEvents(h) => h.stmts.iter().any(has_side_effects),
     }
 }
 

@@ -32,6 +32,9 @@ path = "models/rv_iss"
 path = "models/golden"
 wasm = "prebuilt/golden.wasm"
 
+[[exports]]
+path = "models/types"
+
 [test]
 seed = 42
 component_backend = "wasm"
@@ -437,6 +440,57 @@ fn check_toml() {
     let golden = &metadata.components[1];
     assert_eq!(golden.path, PathBuf::from("models/golden"));
     assert_eq!(golden.wasm, Some(PathBuf::from("prebuilt/golden.wasm")));
+    assert_eq!(metadata.exports.len(), 1);
+    assert_eq!(metadata.exports[0].path, PathBuf::from("models/types"));
+}
+
+#[test]
+fn waveform_timescale_defaults_and_parses() {
+    let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
+    assert_eq!(metadata.test.waveform_timescale.normalized(), (1, -6));
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[test]
+waveform_timescale = "2500ps"
+"#;
+    let metadata: Metadata = toml::from_str(toml).unwrap();
+    assert_eq!(metadata.test.waveform_timescale.to_string(), "2500ps");
+    assert_eq!(metadata.test.waveform_timescale.normalized(), (25, -10));
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[test]
+waveform_timescale = "5 furlongs"
+"#;
+    assert!(toml::from_str::<Metadata>(toml).is_err());
+}
+
+#[test]
+fn waveform_timescale_normalized() {
+    let cases = [
+        ("1us", (1, -6)),
+        ("1ns", (1, -9)),
+        ("10ns", (1, -8)),
+        ("100 ps", (1, -10)),
+        ("1000fs", (1, -12)),
+        ("5ns", (5, -9)),
+        ("1s", (1, 0)),
+        ("1000s", (1000, 0)),
+    ];
+    for (text, expected) in cases {
+        let timescale: WaveFormTimescale = text.parse().unwrap();
+        assert_eq!(timescale.normalized(), expected, "{text}");
+    }
+    for bad in ["", "ns", "0ns", "1.5ns", "1 min", "-1ns"] {
+        assert!(bad.parse::<WaveFormTimescale>().is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -454,6 +508,23 @@ four_state = true
 "#;
     let metadata: Metadata = toml::from_str(toml).unwrap();
     assert!(metadata.test.four_state);
+}
+
+#[test]
+fn shared_modules_default_empty_and_parse() {
+    let metadata: Metadata = toml::from_str(TEST_TOML).unwrap();
+    assert!(metadata.test.shared_modules.is_empty());
+
+    let toml = r#"
+[project]
+name = "test"
+version = "0.1.0"
+
+[test]
+shared_modules = ["Core", "Tile"]
+"#;
+    let metadata: Metadata = toml::from_str(toml).unwrap();
+    assert_eq!(metadata.test.shared_modules, ["Core", "Tile"]);
 }
 
 #[test]
@@ -887,6 +958,9 @@ publish_commit = true
 
 [[components]]
 path = "models/mirror"
+
+[[exports]]
+path = "models/types"
 
 [dependencies]
 trans = {git = "file://{}/trans", version = "0.1.0"}
@@ -2190,4 +2264,16 @@ fn generated_file_keeps_a_clock_ahead_apart() {
     metadata.add_generated_file(path.clone());
     assert!(metadata.build_info.generated_files[&path] < ahead);
     assert_eq!(metadata.build_info.generated_mtimes[&path], ahead);
+}
+
+#[test]
+fn merge_defines_overrides_by_name() {
+    let mut test = Test {
+        defines: vec!["A=1".into(), "B".into(), "C=3".into()],
+        ..Default::default()
+    };
+    test.merge_defines(&["A=2".into(), "B=4".into(), "D".into()]);
+    assert_eq!(test.defines, ["C=3", "A=2", "B=4", "D"]);
+    assert_eq!(split_define("A=x=y"), ("A", Some("x=y")));
+    assert_eq!(split_define("A"), ("A", None));
 }

@@ -6,11 +6,12 @@ use crate::scope;
 use crate::symbol::{
     DocComment, GenericInstanceProperty, GenericMap, Symbol, SymbolId, SymbolKind,
 };
-use crate::symbol_table;
+use crate::symbol_table::{self, ResolveResult};
 use crate::{SVec, svec};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
+use std::rc::Rc;
 use veryl_parser::resource_table::{self, PathId, StrId, TokenId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait as syntax_tree;
@@ -507,11 +508,35 @@ impl GenericSymbolPath {
         };
 
         let mut generic_maps = generic_maps.cloned().unwrap_or_default();
+        // `self` with the omitted generic arguments filled in, for lookup only:
+        // what is written in the path is left as it is.
+        let mut lookup = self.clone();
         for i in 0..self.len() {
             let symbol = symbol_table::resolve_generic_structural(
-                &self.slice(i),
+                &lookup.slice(i),
                 (scope, define_context.clone()),
             );
+
+            // An alias member is declared in terms of the generic parameters, so
+            // the ones left to their defaults have to be bound too.
+            let may_omit = match &symbol {
+                Ok(x) => x.found.kind.is_generic(),
+                Err(_) => !lookup.paths[i].arguments.is_empty(),
+            };
+            let (symbol, filled) = if (i + 1) < self.len()
+                && may_omit
+                && let Some((arguments, instance)) = lookup.resolve_default_arguments(
+                    i,
+                    scope,
+                    &define_context,
+                    &generic_maps,
+                    visited,
+                ) {
+                lookup.paths[i].arguments = arguments;
+                (Ok(instance), true)
+            } else {
+                (symbol, false)
+            };
 
             if let Ok(ref symbol) = symbol
                 && let Some(mut alias_target) = symbol.found.alias_target(false)
@@ -521,6 +546,18 @@ impl GenericSymbolPath {
                     return;
                 }
                 visited.push(symbol.found.id);
+
+                // A `gen` const of the declaring package is substituted by the
+                // package's map, which a qualified path pushes at its package
+                // segment. An imported alias has no such segment, and the const
+                // is not visible from the referring scope.
+                if i == 0
+                    && let Some(package) = symbol.found.get_parent_package()
+                    && package.has_generic_consts()
+                    && !package.has_generic_paramters()
+                {
+                    generic_maps.push(package.generic_map(Some(package.id), &[]));
+                }
 
                 // Imports used by the target are declared around the alias
                 // declaration, not around the referring site.
@@ -560,7 +597,10 @@ impl GenericSymbolPath {
 
             if let Some(path) = self.paths.get_mut(i) {
                 for arg in path.arguments.iter_mut() {
-                    arg.unalias(Some(&generic_maps));
+                    arg.unalias_inner(Some(&generic_maps), &mut visited.clone());
+                }
+                if !filled {
+                    lookup.paths[i].arguments.clone_from(&path.arguments);
                 }
 
                 if let Ok(ref symbol) = symbol
@@ -569,11 +609,58 @@ impl GenericSymbolPath {
                 {
                     let map = symbol
                         .found
-                        .generic_map(Some(symbol.found.id), &path.arguments);
+                        .generic_map(Some(symbol.found.id), &lookup.paths[i].arguments);
                     generic_maps.push(map);
                 }
             }
         }
+    }
+
+    /// The generic arguments of segment `i` with the omitted ones filled by their
+    /// defaults, and the generic instance they name. `None` if nothing is omitted
+    /// or there is no such instance.
+    fn resolve_default_arguments(
+        &self,
+        i: usize,
+        scope: scope::ScopeId,
+        define_context: &DefineContext,
+        generic_maps: &Vec<GenericMap>,
+        visited: &[SymbolId],
+    ) -> Option<(Vec<GenericSymbolPath>, Rc<ResolveResult>)> {
+        let root = (scope, define_context.clone());
+        let base = symbol_table::resolve_base_path(self, i, root.clone()).ok()?;
+        let base = &base.found;
+        // A default can refer to the component it belongs to.
+        if !base.kind.is_generic() || visited.contains(&base.id) {
+            return None;
+        }
+
+        let params = base.generic_parameters();
+        let omitted = params.get(self.paths[i].arguments.len()..)?;
+        if omitted.is_empty() {
+            return None;
+        }
+
+        let mut visited = visited.to_vec();
+        visited.push(base.id);
+
+        // Spelled the way the generic instance was registered.
+        let namespace = scope::namespace(scope, define_context);
+        let mut path = self.slice(i);
+        for (_, param) in omitted {
+            let mut arg = param.default_value.clone()?;
+            arg.qualify_default_argument(base, &namespace);
+            path.paths[i].arguments.push(arg);
+        }
+        for arg in &mut path.paths[i].arguments {
+            arg.unalias_inner(Some(generic_maps), &mut visited.clone());
+            if !base.is_global_function() {
+                arg.append_namespace_path(&namespace, &base.namespace);
+            }
+        }
+
+        let instance = symbol_table::resolve_generic_structural(&path, root).ok()?;
+        Some((path.paths.pop()?.arguments, instance))
     }
 
     pub fn to_literal(&self) -> Option<Literal> {
@@ -767,9 +854,8 @@ impl GenericSymbolPath {
                 }
 
                 for (i, path) in package_path.paths.iter().enumerate() {
-                    let token = Token::generate(path.base.text, self_file_path);
-                    scope::insert_token_scope(
-                        token.id,
+                    let token = scope::path_token(
+                        path.base.text,
                         self_file_path,
                         self_scope,
                         &self_define_context,
@@ -787,6 +873,64 @@ impl GenericSymbolPath {
                 arg.resolve_imported(scope, define_context, generic_maps);
             }
         }
+    }
+
+    /// Default value of a generic parameter, spelled for the place which omits
+    /// the argument. The value is written in terms of the scope declaring the
+    /// generic component, so its names may be missing at the referring side or
+    /// mean something else there.
+    pub fn qualify_default_argument(&mut self, component: &Symbol, reference: &Namespace) {
+        if !self.is_resolvable() {
+            return;
+        }
+
+        let declaration = component.inner_namespace();
+        self.resolve_imported(
+            scope::intern_namespace(&declaration),
+            &declaration.define_context,
+            None,
+        );
+
+        for path in &mut self.paths {
+            for arg in &mut path.arguments {
+                arg.qualify_default_argument(component, reference);
+            }
+        }
+
+        let head = self.base_path(0);
+        let Ok(declared) = symbol_table::resolve((&head, &declaration)) else {
+            return;
+        };
+        // The same spelling already names the same symbol at the referring side.
+        if symbol_table::resolve((&head, reference)).is_ok_and(|x| x.found.id == declared.found.id)
+        {
+            return;
+        }
+        self.append_namespace_path(&declaration, reference);
+    }
+
+    /// A global function is emitted into the namespace of its caller, so the
+    /// generic arguments of a call to one, written in `namespace`, are spelled
+    /// as seen from `caller`. This goes before a generic map is applied: the
+    /// arguments it brings in already are. Returns whether the path refers to
+    /// a global function.
+    pub fn qualify_global_function_arguments(
+        &mut self,
+        namespace: &Namespace,
+        caller: &Namespace,
+    ) -> bool {
+        let is_global_function = symbol_table::resolve((&self.generic_path(), namespace))
+            .is_ok_and(|x| x.found.is_global_function());
+        if is_global_function && self.is_generic() {
+            self.resolve_imported(
+                scope::intern_namespace(namespace),
+                &namespace.define_context,
+                None,
+            );
+            self.unalias(None);
+            self.append_namespace_path(namespace, caller);
+        }
+        is_global_function
     }
 
     pub fn append_namespace_path(&mut self, namespace: &Namespace, target_namespace: &Namespace) {
@@ -839,8 +983,12 @@ impl GenericSymbolPath {
                 // The given path is referened from the `target_namespace`
                 // but it is not visible because it has no package paths.
                 for i in 1..namespace.depth() {
-                    let token = Token::generate(namespace.paths[i], file_path);
-                    scope::insert_token(token.id, file_path, &namespace);
+                    let token = scope::path_token(
+                        namespace.paths[i],
+                        file_path,
+                        scope::intern_namespace(&namespace),
+                        &namespace.define_context,
+                    );
 
                     let symbol_path = GenericSymbol {
                         base: token,
@@ -866,8 +1014,12 @@ impl GenericSymbolPath {
                 && is_head_component
             {
                 // Append the project prefix to the path.
-                let token = Token::generate(head_project, file_path);
-                scope::insert_token(token.id, file_path, &namespace);
+                let token = scope::path_token(
+                    head_project,
+                    file_path,
+                    scope::intern_namespace(&namespace),
+                    &namespace.define_context,
+                );
 
                 let symbol_path = GenericSymbol {
                     base: token,
@@ -882,8 +1034,15 @@ impl GenericSymbolPath {
                 && let Ok(path_symbol) =
                     symbol_table::resolve((&self.slice(i).generic_path(), namespace))
             {
+                // A global function is emitted into the caller namespace, so its
+                // arguments are seen from there.
+                let arg_target = if path_symbol.found.is_global_function() {
+                    target_namespace
+                } else {
+                    &path_symbol.found.namespace
+                };
                 for arg in &mut self.paths[i].arguments {
-                    arg.append_namespace_path(namespace, &path_symbol.found.namespace);
+                    arg.append_namespace_path(namespace, arg_target);
                 }
             }
         }

@@ -17,8 +17,15 @@ use veryl_metadata::{FilelistType, Metadata, SourceMapTarget, Target, sv};
 use veryl_parser::resource_table;
 use veryl_path::PathSet;
 
+/// Builds the components during the analysis (see [`CmdBuild::with_component_build`]).
+type ComponentBuild = Box<dyn Fn(&Metadata)>;
+
 pub struct CmdBuild {
     opt: OptBuild,
+    /// Builds the components, between the analysis of the exported
+    /// packages and interfaces, whose description they may import, and
+    /// that of the rest, which refers to them.
+    component_build: Option<ComponentBuild>,
 }
 
 /// Whether [`CmdBuild::exec`] may skip SystemVerilog emission and the filelist.
@@ -32,7 +39,17 @@ pub enum EmitPolicy {
 
 impl CmdBuild {
     pub fn new(opt: OptBuild) -> Self {
-        Self { opt }
+        Self {
+            opt,
+            component_build: None,
+        }
+    }
+
+    /// Builds the components with `build` during the analysis (see
+    /// [`pipeline::ExportStep::Write`]).
+    pub fn with_component_build(mut self, build: impl Fn(&Metadata) + 'static) -> Self {
+        self.component_build = Some(Box::new(build));
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -70,12 +87,19 @@ impl CmdBuild {
             },
             incremental: true,
             fail_fast: true,
+            export: pipeline::ExportStep::Write {
+                check: self.opt.check,
+                quiet,
+                build: self.component_build.as_deref(),
+            },
         };
         let AnalyzeOutput {
             mut contexts,
             incremental,
             check_error,
             filelist_excluded,
+            export_up_to_date,
+            ..
         } = pipeline::analyze(metadata, &paths, options, ir, test_filter)?;
 
         let mut stopwatch = StopWatch::new();
@@ -91,7 +115,7 @@ impl CmdBuild {
             None
         };
 
-        let mut all_pass = true;
+        let mut all_pass = export_up_to_date;
         if skip_emit {
             contexts.clear();
         }
@@ -667,6 +691,10 @@ incremental = true
     "#;
 
     fn run_native_test(metadata: &mut Metadata) -> bool {
+        run_native_test_with_defines(metadata, Vec::new())
+    }
+
+    fn run_native_test_with_defines(metadata: &mut Metadata, define: Vec<String>) -> bool {
         Analyzer::new(metadata).clear();
         let test = crate::cmd_test::CmdTest::new(crate::OptTest {
             files: Vec::new(),
@@ -675,13 +703,15 @@ incremental = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
             include_ignored: false,
-            define: Vec::new(),
+            define,
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -702,6 +732,7 @@ incremental = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
@@ -709,6 +740,7 @@ incremental = true
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -721,7 +753,10 @@ incremental = true
     fn run_check(metadata: &mut Metadata) -> Result<bool> {
         Analyzer::new(metadata).clear();
 
-        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck { files: Vec::new() });
+        let check = crate::cmd_check::CmdCheck::new(crate::OptCheck {
+            files: Vec::new(),
+            ..Default::default()
+        });
         let ret = check.exec(metadata);
 
         Analyzer::new(metadata).clear();
@@ -1624,6 +1659,7 @@ dep = {path = "../dep"}
             output_intent: OutputIntent::Never,
             incremental: true,
             fail_fast: true,
+            export: pipeline::ExportStep::None,
         };
         let AnalyzeOutput {
             incremental,
@@ -1926,6 +1962,7 @@ exclude_std = true
             wave: false,
             backend: crate::Backend::Interpret,
             backend_validate: None,
+            sim_threads: None,
             disable_ff_opt: false,
             allow_multi_pass: false,
             ignored: false,
@@ -1933,6 +1970,7 @@ exclude_std = true
             define: Vec::new(),
             no_capture: false,
             seed: None,
+            runtime_arg: vec![],
             four_state: false,
             format: crate::Format::Pretty,
             format_version: None,
@@ -1970,6 +2008,36 @@ exclude_std = true
         let filelist = fs::read_to_string(project_path.join("example_test.f")).unwrap();
         assert!(filelist.contains("dut.sv"), "{filelist}");
         assert!(!filelist.contains("tb.sv"), "{filelist}");
+    }
+
+    const DEFINE_TEST: &str = r#"
+    #[test(test_define)]
+    module test_define {
+        const W: u32 = $define::WIDTH;
+        initial {
+            $assert(W == 16, "W must be 16");
+            $finish();
+        }
+    }
+    "#;
+
+    #[test]
+    fn cli_define_overrides_toml_define_value() {
+        let _lock = BUILD_TEST_LOCK.lock().unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut metadata, _project_path) = write_incremental_project(
+            tempdir.path(),
+            "define_override",
+            &[("tb.veryl", DEFINE_TEST)],
+        );
+        metadata.test.defines = vec!["WIDTH=8".into()];
+
+        assert!(!run_native_test_with_defines(&mut metadata, Vec::new()));
+        assert!(run_native_test_with_defines(
+            &mut metadata,
+            vec!["WIDTH=16".into()]
+        ));
+        assert_eq!(metadata.test.defines, ["WIDTH=16"]);
     }
 
     /// Emitting nothing records no generated files, and `output_is_stale` reads a

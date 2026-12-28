@@ -231,6 +231,14 @@ pub(crate) fn array_arg_values(
     }
 }
 
+/// `_` is assignable as an unconnected port, but a function argument has no
+/// such form, so an actual that names no destination is rejected too.
+fn check_assignable_arg(context: &mut Context, expr: &Expression, dst: &[VarPathSelect]) {
+    if !expr.is_assignable() || dst.is_empty() {
+        context.insert_error(AnalyzerError::unassignable_output(&expr.token_range()));
+    }
+}
+
 fn check_output_arg_aggregate(
     context: &mut Context,
     formal: &crate::ir::Type,
@@ -243,6 +251,14 @@ fn check_output_arg_aggregate(
         && dst.path.0.len() == 1
         && dst.select.is_empty()
     {
+        if crate::conv::utils::check_strict_type_assignment(
+            context,
+            &dst.comptime.r#type,
+            formal,
+            &dst.token,
+        ) {
+            return;
+        }
         check_function_arg_aggregate(context, &dst.comptime.r#type, formal, &dst.token);
     }
 }
@@ -744,6 +760,7 @@ impl Arguments {
                                 context,
                                 Some(&arg_type.array),
                                 Some(arg_type.width()),
+                                arg_type.kind.width().unwrap_or(1),
                                 &mut expr,
                             )?;
                         }
@@ -755,7 +772,22 @@ impl Arguments {
                         let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
                         let expr_token = expr_comptime.token;
                         let expr_type = expr_comptime.r#type.clone();
-                        check_function_arg_aggregate(context, arg_type, &expr_type, &expr_token);
+                        if !crate::conv::utils::check_strict_type_assignment(
+                            context,
+                            arg_type,
+                            &expr_type,
+                            &expr_token,
+                        ) {
+                            crate::conv::utils::check_strict_array_literal(
+                                context, arg_type, &expr,
+                            );
+                            check_function_arg_aggregate(
+                                context,
+                                arg_type,
+                                &expr_type,
+                                &expr_token,
+                            );
+                        }
                         if arg_type.include_clock_reset() {
                             let expr_comptime = expr.eval_comptime(context, None);
                             let expr_token = expr_comptime.token;
@@ -769,6 +801,7 @@ impl Arguments {
                         inputs.push((path.clone(), expr));
                     }
                     Direction::Output => {
+                        check_assignable_arg(context, &expr, &dst);
                         let dst: Vec<_> = dst
                             .into_iter()
                             .filter_map(|x| x.to_assign_destination(context, false))
@@ -779,14 +812,25 @@ impl Arguments {
                     // `inout` is copy-in / copy-out: the actual is read on entry
                     // and written back on return.
                     Direction::Inout => {
+                        check_assignable_arg(context, &expr, &dst);
                         let arg_type = &arg.comptime.r#type;
-                        expr.eval_comptime(context, arg_type.total_width());
+                        let expr_comptime = expr.eval_comptime(context, arg_type.total_width());
+                        let expr_token = expr_comptime.token;
+                        let expr_type = expr_comptime.r#type.clone();
+                        let reported_in = crate::conv::utils::check_strict_type_assignment(
+                            context,
+                            arg_type,
+                            &expr_type,
+                            &expr_token,
+                        );
                         inputs.push((path.clone(), expr));
                         let dst: Vec<_> = dst
                             .into_iter()
                             .filter_map(|x| x.to_assign_destination(context, false))
                             .collect();
-                        check_output_arg_aggregate(context, arg_type, &dst);
+                        if !reported_in {
+                            check_output_arg_aggregate(context, arg_type, &dst);
+                        }
                         outputs.push((path.clone(), dst));
                     }
                     _ => (),
@@ -797,7 +841,10 @@ impl Arguments {
 
                 check_compatibility(context, &arg.comptime.r#type, expr_comptime, &expr_token);
 
-                let actual = &dst[0];
+                let Some(actual) = dst.first() else {
+                    context.insert_error(AnalyzerError::unassignable_output(&expr_token));
+                    continue;
+                };
                 for x in &arg.members {
                     let arg_path = x.0.clone();
                     let direction = x.2;

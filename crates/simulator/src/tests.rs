@@ -21,7 +21,12 @@ use veryl_parser::Parser;
 /// Whether the comb runs as AOT-C code, i.e. the dataflow settle's `.so`.
 /// With dataflow off the comb has no AOT-C path, so this holds vacuously.
 pub(crate) fn comb_is_aot_native(ir: &Ir) -> bool {
-    !dataflow_on() || ir.dataflow.as_ref().is_some_and(|d| d.cell.get().is_some())
+    !dataflow_on()
+        || ir
+            .dataflow
+            .as_ref()
+            .and_then(|d| d.root_set())
+            .is_some_and(|r| r.cell.get().is_some())
 }
 
 pub(crate) fn dataflow_on() -> bool {
@@ -92,6 +97,7 @@ enum Allowed {
     Nothing,
     CombLoop,
     MismatchAssignment,
+    UnassignVariable,
 }
 
 impl Allowed {
@@ -103,6 +109,7 @@ impl Allowed {
             Allowed::MismatchAssignment => {
                 matches!(error, AnalyzerError::MismatchAssignment { .. })
             }
+            Allowed::UnassignVariable => matches!(error, AnalyzerError::UnassignVariable { .. }),
         }
     }
 }
@@ -163,6 +170,17 @@ fn analyze_top_allowing_mismatch_assignment(
     analyze_top_inner(code, config, top, Allowed::MismatchAssignment, &[])
 }
 
+/// For the tests of an always_comb that reads a variable before writing it,
+/// which the analyzer warns about whatever the attributes say.
+#[track_caller]
+fn analyze_top_allowing_unassign_variable(
+    code: &str,
+    config: &Config,
+    top: &str,
+) -> Result<Ir, SimulatorError> {
+    analyze_top_inner(code, config, top, Allowed::UnassignVariable, &[])
+}
+
 #[track_caller]
 fn analyze_top_inner(
     code: &str,
@@ -177,10 +195,7 @@ fn analyze_top_inner(
     let parser = Parser::parse(code, &"").unwrap();
     let analyzer = Analyzer::new(&metadata);
     let mut context = Context::default();
-    context.config.defines = defines
-        .iter()
-        .map(|x| veryl_parser::resource_table::insert_str(x))
-        .collect();
+    context.config.set_defines(defines);
     symbol_table::set_defines(&context.config.defines);
 
     let mut errors = vec![];
@@ -216,8 +231,6 @@ fn analyze_multi_file_prj(
 ) -> Result<Ir, SimulatorError> {
     symbol_table::clear();
 
-    let metadata = Metadata::create_default("prj").unwrap();
-
     // Parse all files and run pass1 for each
     let mut parsers = vec![];
     let mut analyzers = vec![];
@@ -230,6 +243,7 @@ fn analyze_multi_file_prj(
         } else {
             prjs[prjs.len() - 1]
         };
+        let metadata = Metadata::create_default(prj).unwrap();
         let parser = Parser::parse(code, &path).unwrap();
         let analyzer = Analyzer::new(&metadata);
         all_errors.append(&mut analyzer.analyze_pass1(prj, &parser.veryl));
@@ -307,14 +321,14 @@ fn find_var_at_offset(
             }
         }
     }
-    for child in &module.children {
+    for child in module.children() {
         let child_prefix = if prefix.is_empty() {
-            format!("{}", child.name)
+            child.qualified_name()
         } else {
-            format!("{}.{}", prefix, child.name)
+            format!("{}.{}", prefix, child.qualified_name())
         };
         if let Some(name) =
-            find_var_at_offset(child, buf_base, buf_len, target_offset, &child_prefix)
+            find_var_at_offset(&child, buf_base, buf_len, target_offset, &child_prefix)
         {
             return Some(name);
         }
@@ -463,8 +477,8 @@ impl DualSimulator {
             "variable sets differ between the arms",
         );
         assert_eq!(
-            jit.children.len(),
-            interp.children.len(),
+            jit.children().count(),
+            interp.children().count(),
             "child module counts differ between the arms",
         );
         // Storage the fusion pass retired is never written again, and the two
@@ -520,8 +534,8 @@ impl DualSimulator {
                 }
             }
         }
-        for (jc, ic) in jit.children.iter().zip(interp.children.iter()) {
-            self.compare_vars_recursive(jc, ic);
+        for (jc, ic) in jit.children().zip(interp.children()) {
+            self.compare_vars_recursive(&jc, &ic);
         }
     }
 
@@ -607,11 +621,16 @@ mod component;
 mod component_sim;
 mod dataflow;
 mod derived_clock;
+mod diff_fuzz;
 mod dut_reuse;
 mod error;
+mod event_threads;
 mod guarded_cover;
+mod hier;
 mod hier_ref;
+mod interface_body;
 mod simulation;
+mod test_module_storage;
 mod testbench;
 
 mod selection_regressions;

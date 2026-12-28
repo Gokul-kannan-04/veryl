@@ -27,9 +27,26 @@ pub struct ScopeContext {
     /// inlined-function storage per call-site (see the `FunctionCall`
     /// factor in `expression.rs`).  `None` until first queried.
     pub func_offset_index: Option<HashMap<isize, VarId>>,
+    pub ff_shadow_offsets: Option<HashMap<isize, isize>>,
 }
 
 impl ScopeContext {
+    /// An initial block writes both slots of a dual-slot FF. Cache their
+    /// locations once so initializing an array element costs one lookup.
+    pub fn ff_shadow_offset(&mut self, off: isize) -> Option<isize> {
+        self.ff_shadow_offsets
+            .get_or_insert_with(|| {
+                self.variable_meta
+                    .values()
+                    .flat_map(|meta| &meta.elements)
+                    .filter(|e| e.is_ff() && e.current_offset() != e.next_offset)
+                    .map(|e| (e.current_offset(), e.next_offset))
+                    .collect()
+            })
+            .get(&off)
+            .copied()
+    }
+
     /// Map a comb byte offset to the function-affiliated variable that owns
     /// it, or `None` if the offset belongs to a non-function (module /
     /// always-block) variable.  Builds the index on first call.
@@ -92,6 +109,10 @@ pub struct Context {
     /// `peeled_declarations` of each instantiated component, keyed as
     /// `chunk_cache` is, so identical instances peel once.
     pub peel_cache: HashMap<*const air::Component, Option<Vec<air::Declaration>>>,
+    /// Each instantiated component's functions after `lower_function_loops`,
+    /// keyed as `chunk_cache` is, so identical instances lower once; `None`
+    /// when lowering changed nothing and the component's own map serves.
+    pub lowered_functions: HashMap<*const air::Component, Option<HashMap<VarId, air::Function>>>,
     /// `nested_tb::has_testbench` of each instantiated component.
     pub testbench_cache: HashMap<*const air::Component, bool>,
     pub expanding_functions: HashSet<VarId>,
@@ -111,6 +132,15 @@ pub struct Context {
     /// boundary is de-aliased — the DUT's internals stay aliased (they relocate
     /// uniformly with it, no per-cycle boundary copies on hot paths).
     pub in_reuse_dut: bool,
+    /// The groups of the templates whose conversions enclose the current one.
+    pub hier_open: Vec<usize>,
+    /// The parameters read from storage instead of folded while converting
+    /// a template of several specializations (`TemplateSet::lifted`).
+    pub hier_lifted: Option<Arc<HashSet<veryl_parser::resource_table::StrId>>>,
+    /// Why the hierarchy templates fell back to flat statements: the
+    /// conversion then differs from one without templates, so the caller
+    /// converts again with them off.
+    pub hier_fell_back: Option<String>,
     /// Shared only by builds in the same `BuildSession`.
     pub(crate) dut_reuse: Arc<crate::backend::inst::DutReuseCache>,
     pub(crate) comb_cache: Arc<super::comb_pipeline_cache::CombPipelineCache>,

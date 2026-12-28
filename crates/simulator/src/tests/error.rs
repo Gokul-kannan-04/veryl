@@ -451,6 +451,67 @@ fn unsupported_sv_module_instance() {
 }
 
 #[test]
+fn unsupported_constant_without_value() {
+    // The value lives in SystemVerilog, so the simulator has none to read.
+    let reads = [
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $define::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Top (
+            c: output logic<32>,
+        ) {
+            const A: u32 = $sv::pkg::WIDTH;
+            assign c = A;
+        }
+        "#,
+        r#"
+        module Sub #(
+            param P: u32 = 1,
+        ) (
+            o: output logic<32>,
+        ) {
+            assign o = P;
+        }
+        module Top (
+            c: output logic<32>,
+        ) {
+            inst u: Sub #(
+                P: $define::WIDTH,
+            ) (
+                o: c,
+            );
+        }
+        "#,
+    ];
+    for read in reads {
+        for defines in [&[][..], &["WIDTH"][..], &["WIDTH=FOO"][..]] {
+            let result =
+                analyze_top_inner(read, &Config::default(), "Top", Allowed::Nothing, defines);
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedDescription { .. })),
+                "defines={defines:?} code={read}"
+            );
+        }
+    }
+
+    let unread = r#"
+    module Top (
+        c: output logic<32>,
+    ) {
+        const A: u32 = $define::WIDTH;
+        assign c = 1;
+    }
+    "#;
+    assert!(analyze_top(unread, &Config::default(), "Top").is_ok());
+}
+
+#[test]
 fn dynamic_index_leaving_a_sub_array() {
     // These used to hit a `build_linear_index_expr` assertion instead of
     // reporting.
@@ -649,77 +710,13 @@ fn comb_logic_without_a_one_pass_order_is_rejected() {
 }
 
 #[test]
-fn string_storage_the_simulator_cannot_size() {
-    // A `string` variable is sized from the assignments in its own module.
-    // Text that reaches it any other way would be cut to the nominal 1-bit
-    // width of the `string` type, so these are rejected instead.
+fn string_operation_the_simulator_cannot_perform() {
+    // A `string` stores a handle of its text, read as bits at the width of
+    // its longest text. That width is not known for a text from outside the
+    // module (a port, a function argument, a hierarchical reference, a
+    // runtime argument) or from a concatenation of strings or `$sformatf`,
+    // and a concatenation destination has no window for a text.
     let cases = [
-        (
-            "input port",
-            r#"
-            module Sub (s: input string) {
-                initial {
-                    $display("%s", s);
-                }
-            }
-            #[test(Top)]
-            module Top {
-                inst u: Sub (s: "hello");
-            }
-            "#,
-        ),
-        (
-            "function output argument",
-            r#"
-            function set (o: output string) {
-                o = "hello";
-            }
-            #[test(Top)]
-            module Top {
-                var s: string;
-                initial {
-                    set(s);
-                }
-            }
-            "#,
-        ),
-        (
-            "hierarchical read",
-            r#"
-            module Sub {
-                let m: string = "hello";
-                initial {
-                    $display("%s", m);
-                }
-            }
-            #[test(Top)]
-            module Top {
-                inst u: Sub;
-                initial {
-                    $display("%s", u.m);
-                }
-            }
-            "#,
-        ),
-        (
-            "hierarchical write",
-            r#"
-            module Sub {
-                var m: string;
-                assign m = "init";
-                initial {
-                    $display("%s", m);
-                }
-            }
-            #[test(Top)]
-            module Top {
-                inst u: Sub;
-                initial {
-                    u.m = "hello";
-                }
-            }
-            "#,
-        ),
         (
             "concatenation destination",
             r#"
@@ -732,15 +729,291 @@ fn string_storage_the_simulator_cannot_size() {
                 }
             }
             "#,
+            true,
+        ),
+        (
+            "bits of an input port",
+            r#"
+            module Sub (s: input string) {
+                var x: logic<8>;
+                initial {
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            #[test(Top)]
+            module Top {
+                inst u: Sub (s: "hello");
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a concatenation of strings",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var t: string;
+                var x: logic<8>;
+                initial {
+                    t = "a";
+                    s = {t, "b"};
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a formatted text",
+            r#"
+            #[test(Top)]
+            module Top {
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = $sformatf("%0d", 8'd1);
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "formatted text read as bits",
+            r#"
+            #[test(Top)]
+            module Top {
+                var x: logic<8>;
+                initial {
+                    x = $sformatf("%0d", 8'd1);
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a runtime argument",
+            r#"
+            #[test(Top)]
+            module Top {
+                var args: $tb::runtime_args;
+                var s: string;
+                var x: logic<8>;
+                initial {
+                    s = args.get_string("NAME", "a");
+                    x = s[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
+        ),
+        (
+            "bits of a hierarchical reference",
+            r#"
+            module Sub {
+                var m: string;
+                initial {
+                    m = "hello";
+                }
+            }
+            #[test(Top)]
+            module Top {
+                inst u: Sub;
+                var x: logic<8>;
+                initial {
+                    x = u.m[7:0];
+                    $display("%h", x);
+                }
+            }
+            "#,
+            false,
         ),
     ];
 
-    for (name, code) in cases {
+    for (name, code, storage) in cases {
         let result = analyze_top(code, &Config::default(), "Top");
-        assert!(
-            matches!(result, Err(SimulatorError::UnsupportedString { .. })),
-            "{name}: expected UnsupportedString, got {:?}",
-            result.err()
-        );
+        if storage {
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedString { .. })),
+                "{name}: expected UnsupportedString, got {:?}",
+                result.err()
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SimulatorError::UnsupportedStringOperation { .. })
+                ),
+                "{name}: expected UnsupportedStringOperation, got {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_input_is_an_error_not_a_panic() {
+    // The array literals are valid Veryl the simulator cannot shape yet; the
+    // rest leave a value the simulator needs unknown.
+    let cases = [
+        (
+            "array literal in a ternary arm",
+            "Top",
+            r#"
+            module Top (
+                s: input  logic,
+                a: input  logic<2>,
+                o: output logic<4>,
+            ) {
+                var t: logic<2, 2>;
+                assign t = if s ? '{a, 2'd1} : '{2'd1, a};
+                assign o = t;
+            }
+            "#,
+        ),
+        (
+            "array literal on an instance port",
+            "Top",
+            r#"
+            module Sub (
+                p: input  logic<2, 4>,
+                o: output logic<8>,
+            ) {
+                assign o = p;
+            }
+            module Top (
+                a: input  logic<4>,
+                o: output logic<8>,
+            ) {
+                inst u: Sub (
+                    p: '{a, 4'h2},
+                    o   ,
+                );
+            }
+            "#,
+        ),
+        (
+            "instance array indexed by a SystemVerilog constant",
+            "Top",
+            r#"
+            package Pkg {
+                const N: u32 = $sv::pkg::N;
+            }
+            interface Bus {
+                var d: logic;
+                modport mp {
+                    d: output,
+                }
+            }
+            module Leaf (
+                b: modport Bus::mp,
+            ) {
+                assign b.d = 1;
+            }
+            module Top {
+                inst buses: Bus [Pkg::N + 1];
+                inst u: Leaf (
+                    b: buses[Pkg::N].mp,
+                );
+            }
+            "#,
+        ),
+        (
+            "generic module as the top",
+            "Generic",
+            r#"
+            proto package Proto {
+                const N: u32;
+            }
+            package Impl for Proto {
+                const N: u32 = 2;
+            }
+            module Generic::<P: Proto> (
+                i: input  logic [P::N],
+                o: output logic [P::N],
+            ) {
+                assign o = i;
+            }
+            module Top (
+                i: input  logic [2],
+                o: output logic [2],
+            ) {
+                inst u: Generic::<Impl> (i, o);
+            }
+            "#,
+        ),
+        (
+            "dynamic select on a string parameter",
+            "Top",
+            r#"
+            module Top #(
+                param S: string = "ab",
+            ) (
+                i: input  logic<3>,
+                o: output logic   ,
+            ) {
+                assign o = S[i];
+            }
+            "#,
+        ),
+        (
+            "array dimension from a SystemVerilog constant",
+            "Top",
+            r#"
+            package Pkg {
+                const N: u32 = $sv::pkg::N;
+            }
+            module Top (
+                o: output logic<4>,
+            ) {
+                var t: logic<4> [Pkg::N + 1];
+                always_comb {
+                    t[Pkg::N] = 1;
+                }
+                assign o = t[0];
+            }
+            "#,
+        ),
+        (
+            "function of a generic package parameter at the top",
+            "Generic",
+            r#"
+            proto package Proto {
+                function f (
+                    x: input logic,
+                ) -> logic ;
+            }
+            module Generic::<P: Proto> (
+                i: input  logic,
+                o: output logic,
+            ) {
+                assign o = P::f(i);
+            }
+            "#,
+        ),
+    ];
+
+    for (name, top, code) in cases {
+        for config in [
+            Config::default(),
+            Config {
+                use_jit: true,
+                use_4state: true,
+                ..Default::default()
+            },
+        ] {
+            let result = analyze_top(code, &config, top);
+            assert!(
+                matches!(result, Err(SimulatorError::UnsupportedDescription { .. })),
+                "{name}: expected UnsupportedDescription, got {:?}",
+                result.err()
+            );
+        }
     }
 }

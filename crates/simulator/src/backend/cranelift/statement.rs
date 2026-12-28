@@ -1,6 +1,7 @@
 //! Cranelift codegen impl blocks for `ProtoStatement` and friends,
 //! sibling to the IR-side impls in `crate::ir::statement`.
 
+use super::expression::build_condition;
 use super::helpers::*;
 use super::runtime::{
     Context as CraneliftContext, MARK_COMPARE_MAX_BYTES, emit_inline_write_log_push,
@@ -220,11 +221,14 @@ impl ProtoAssignDynamicStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
-        if let Some(ds) = self
-            .dynamic_select
-            .as_ref()
-            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
-        {
+        if !crate::wide_ops::fits_packed_width(self.dst_width) {
+            return false;
+        }
+        if let Some(ds) = self.dynamic_select.as_ref().filter(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 64)
+        }) {
             return ds.index_expr.width() <= 64
                 && ds.index_expr.can_build_binary()
                 && self.dst_index_expr.width() <= 64
@@ -282,11 +286,11 @@ impl ProtoAssignDynamicStatement {
         context: &mut CraneliftContext,
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
-        if self
-            .dynamic_select
-            .as_ref()
-            .is_some_and(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 64))
-        {
+        if self.dynamic_select.as_ref().is_some_and(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 64)
+        }) {
             return super::selection::assign_dynamic(self, context, builder);
         }
         // The narrow path below assumes a native (≤8-byte) dst; route the
@@ -1278,6 +1282,9 @@ impl ProtoStatement {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
     pub fn build_binary(
@@ -1377,6 +1384,9 @@ impl ProtoStatement {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
 }
@@ -1401,11 +1411,14 @@ impl ProtoAssignStatement {
     }
 
     pub fn can_build_binary(&self) -> bool {
-        if let Some(ds) = self
-            .dynamic_select
-            .as_ref()
-            .filter(|d| d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128))
-        {
+        if !crate::wide_ops::fits_packed_width(self.dst_width) {
+            return false;
+        }
+        if let Some(ds) = self.dynamic_select.as_ref().filter(|d| {
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 128)
+        }) {
             return ds.index_expr.width() <= 64
                 && ds.index_expr.can_build_binary()
                 && self.expr.can_build_binary();
@@ -1465,7 +1478,9 @@ impl ProtoAssignStatement {
         builder: &mut FunctionBuilder,
     ) -> Option<()> {
         if self.dynamic_select.as_ref().is_some_and(|d| {
-            d.row_elements.is_some() || (d.low_adjust != 0 && self.dst_width > 128)
+            d.row_elements.is_some()
+                || d.limit.is_some()
+                || (d.low_adjust != 0 && self.dst_width > 128)
         }) {
             return super::selection::assign(self, context, builder);
         }
@@ -2511,12 +2526,7 @@ impl ProtoIfStatement {
 
         // Evaluate condition
         if let Some(x) = &self.cond {
-            let (cond_payload, cond_mask_xz) = x.build_binary(context, builder)?;
-            let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                builder.ins().band_not(cond_payload, mask_xz)
-            } else {
-                cond_payload
-            };
+            let effective_cond = build_condition(x, context, builder)?;
             builder
                 .ins()
                 .brif(effective_cond, true_block, &[], false_block, &[]);
@@ -2951,12 +2961,7 @@ impl ProtoCaseStatement {
             let body_block = builder.create_block();
             let next_block = builder.create_block();
 
-            let (cond_payload, cond_mask_xz) = arm.cond.build_binary(context, builder)?;
-            let effective_cond = if let Some(mask_xz) = cond_mask_xz {
-                builder.ins().band_not(cond_payload, mask_xz)
-            } else {
-                cond_payload
-            };
+            let effective_cond = build_condition(&arm.cond, context, builder)?;
             builder
                 .ins()
                 .brif(effective_cond, body_block, &[], next_block, &[]);
@@ -3190,7 +3195,7 @@ mod tests {
 
     mod dataflow_marks {
         use crate::backend::cranelift::runtime::{
-            CellWatch, build_binary_marked, build_cell_binary,
+            CellWatch, build_binary_marked, build_cell_binary, build_reporting_binary,
         };
         use crate::ir::opt::dataflow::{EventMarks, MarkTable, StoreMarks};
         use crate::ir::variable::VarOffset;
@@ -3262,6 +3267,39 @@ mod tests {
             assert_eq!(run(false, 5, 0), [0b100, 0b1], "a change must mark");
             assert_eq!(run(false, 5, 5), [0, 0], "no change marks nothing");
             assert_eq!(run(true, 5, 5), [0b100, 0b1], "`always` marks every run");
+        }
+
+        /// A reporting cell copying comb byte 0 to byte 8 returns nonzero
+        /// exactly when byte 8 changed, and keeps its fourth argument as the
+        /// FF delta.
+        #[test]
+        fn a_reporting_cell_returns_whether_its_boundary_moved() {
+            let stmt = assign(VarOffset::Comb(8), 0);
+            let (f, _keep) = build_reporting_binary(&Config::default(), vec![stmt], &[(8, 9)])
+                .expect("the cell must compile");
+            let run = |src: u8, old: u8| -> u64 {
+                let mut comb = [0u8; 16];
+                comb[0] = src;
+                comb[8] = old;
+                let ff = [0u8; 8];
+                let mut log = WriteLogBuffer::with_capacity(4, 4);
+                let changed = unsafe {
+                    f(
+                        ff.as_ptr(),
+                        comb.as_mut_ptr(),
+                        &mut log as *mut _ as *mut u8,
+                        0,
+                    )
+                };
+                assert_eq!(comb[8], src);
+                changed
+            };
+            assert_ne!(run(5, 0), 0, "a change must report");
+            assert_eq!(run(5, 5), 0, "no change reports nothing");
+            assert!(
+                build_reporting_binary(&Config::default(), vec![], &[(0, 65)]).is_none(),
+                "a boundary past the compare cap is left to the caller"
+            );
         }
 
         fn event_marks(comb: MarkTable, ff: MarkTable) -> StoreMarks {

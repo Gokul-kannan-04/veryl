@@ -37,6 +37,7 @@ use crate::symbol::{
 };
 use crate::symbol_path::{GenericSymbol, GenericSymbolPath, SymbolPath, SymbolPathNamespace};
 use crate::symbol_table;
+use crate::tb_component::is_tb_namespace;
 use crate::value::Value;
 use crate::{HashMap, HashSet, ir_error};
 use std::sync::Arc;
@@ -91,10 +92,13 @@ impl Conv<&GenerateItem> for ir::DeclarationBlock {
             GenerateItem::GenerateForDeclaration(x) => {
                 Conv::conv(context, x.generate_for_declaration.as_ref())
             }
-            GenerateItem::GenerateBlockDeclaration(x) => Conv::conv(
-                context,
-                x.generate_block_declaration.generate_named_block.as_ref(),
-            ),
+            GenerateItem::GenerateBlockDeclaration(x) => {
+                let block = x.generate_block_declaration.generate_named_block.as_ref();
+                context.push_hierarchy(block.identifier.text());
+                let ret = context.block(|c| Conv::conv(c, block));
+                context.pop_hierarchy();
+                ret
+            }
             GenerateItem::ConstDeclaration(x) => Ok(ir::DeclarationBlock::new(Conv::conv(
                 context,
                 x.const_declaration.as_ref(),
@@ -655,15 +659,16 @@ impl Conv<&PortDeclarationItem> for () {
 
                 if x.is_anonymous_expression() {
                     None
+                } else if let ValueVariant::NumericArray(values) = &comptime.value {
+                    Some(values.clone())
                 } else {
-                    let value = comptime.get_value()?.clone();
-                    Some((value, comptime))
+                    Some(vec![comptime.get_value()?.clone()])
                 }
             } else {
                 None
             };
 
-            if let Some((value, _)) = default_value {
+            if let Some(values) = default_value {
                 // The default seeds the port's *storage* (used when an instance
                 // leaves the port unconnected), but the port itself must stay a
                 // runtime variable: the module IR is shared by every instance,
@@ -672,14 +677,13 @@ impl Conv<&PortDeclarationItem> for () {
                 // expressions over the port to the default for all instances.
                 let comptime = Comptime::from_type(r#type.clone(), clock_domain, variable_token);
 
-                // TODO for array
                 let id = context.insert_var_path(path.clone(), comptime);
 
                 for x in r#type.expand_struct_union(&path, &[], None) {
                     let r#type = x.part_select.last().unwrap().r#type.clone();
                     let mut comptime = Comptime::from_type(r#type, clock_domain, variable_token);
                     let path = x.path.clone();
-                    comptime.part_select = Some(x);
+                    comptime.part_select = Some(Box::new(x));
                     context.insert_var_path_with_id(path, id, comptime);
                 }
 
@@ -689,7 +693,7 @@ impl Conv<&PortDeclarationItem> for () {
                     path,
                     kind,
                     r#type,
-                    vec![value.clone()],
+                    values,
                     context.get_affiliation(),
                     &variable_token,
                     array_limit,
@@ -777,7 +781,10 @@ impl Conv<&VarDeclaration> for ir::Declaration {
                 match &c.kind {
                     TbComponentKind::External(component) => {
                         if !context.in_test_module {
-                            context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                            if !is_tb_namespace(ud.path.paths[0].base.text) {
+                                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                            }
                             return Ok(ir::Declaration::Null);
                         }
                         if let Some(manifest) = crate::component_manifest_table::get(*component)
@@ -1183,7 +1190,10 @@ fn conv_function(
     if context.converting_funcs.contains(&symbol.id) {
         return Ok(());
     }
-    let id = context.insert_func_path(path.clone());
+    let in_generate_block = crate::scope::owner_of(symbol.scope)
+        .and_then(symbol_table::get)
+        .is_none_or(|x| matches!(x.kind, SymbolKind::Block));
+    let id = context.insert_func_path(path.clone(), in_generate_block);
 
     let proeprty = match &symbol.kind {
         SymbolKind::Function(x) => x,
@@ -1220,7 +1230,7 @@ fn conv_function(
     // kept below the `?`-bearing setup so an early error leaves no stale entry.
     context.converting_funcs.push(symbol.id);
     context.push_affiliation(Affiliation::Function);
-    context.push_hierarchy(name);
+    context.push_function_hierarchy(name);
     context.push_namespace(namespace);
 
     let token: TokenRange = symbol.token.into();
@@ -1508,16 +1518,41 @@ impl Conv<&InstDeclaration> for ir::Declaration {
             .scoped_identifier
             .as_ref()
             .into();
+
+        // A #[testbench] module is not emitted, so an instance of it in
+        // emitted code would reference a missing module.
+        if let Ok(symbol) = symbol_table::resolve(&path)
+            && let SymbolKind::Module(target) = &symbol.found.kind
+            && target.testbench
+            && !context.in_test_module
+        {
+            let token: TokenRange = value
+                .component_instantiation
+                .scoped_identifier
+                .as_ref()
+                .into();
+            context.insert_error(AnalyzerError::invalid_testbench_module_usage(&token));
+            return Ok(ir::Declaration::Null);
+        }
+
         if let Ok(symbol) = symbol_table::resolve(&path)
             && let SymbolKind::TbComponent(ref tb_prop) = symbol.found.kind
         {
             if !context.in_test_module {
-                let token: TokenRange = value
+                let type_path: GenericSymbolPath = value
                     .component_instantiation
                     .scoped_identifier
                     .as_ref()
                     .into();
-                context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                // A direct `$tb`/`$comp` path is reported by `CheckStatement`.
+                if !is_tb_namespace(type_path.paths[0].base.text) {
+                    let token: TokenRange = value
+                        .component_instantiation
+                        .scoped_identifier
+                        .as_ref()
+                        .into();
+                    context.insert_error(AnalyzerError::invalid_tb_usage(&token));
+                }
                 return Ok(ir::Declaration::Null);
             }
 
@@ -1672,7 +1707,8 @@ impl Conv<&InstDeclaration> for ir::Declaration {
         let symbol = symbol_table::get(sig.symbol).unwrap();
 
         let parameters = symbol.kind.get_parameters();
-        let overridden_params = get_overridden_params(context, value)?;
+        let overridden_params =
+            get_overridden_params(context, value, &symbol, &sig.to_generic_map())?;
         for x in parameters {
             let path = VarPath::new(x.name);
             if let Some(value) = overridden_params.get(&path) {
@@ -1810,6 +1846,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings,
                     component: component_arc,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
             ir::Component::Interface(component) => {
@@ -1825,7 +1862,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                 }
 
                 let base = value.identifier.text();
-                context.extract_interface_member(
+                let members = context.extract_interface_member(
                     base,
                     &array,
                     component.clone(),
@@ -1833,6 +1870,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     clock_domain,
                     token,
                 );
+                context.extract_interface_body(base, &array, component, &members, token);
 
                 // insert path of interface instance
                 let path = VarPath::new(value.identifier.text());
@@ -1930,6 +1968,7 @@ impl Conv<&InstDeclaration> for ir::Declaration {
                     interface_bindings: vec![],
                     component,
                     token,
+                    nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
                 })))
             }
         }

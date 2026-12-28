@@ -3,7 +3,10 @@ use crate::generic_inference_table;
 use crate::ir::ValueVariant;
 use crate::namespace::Namespace;
 use crate::symbol::GenericMap;
-use crate::symbol::{GenericBoundKind, SymbolId, SymbolKind, TypeKind};
+use crate::symbol::{
+    AliasInterfaceProperty, AliasModuleProperty, GenericBoundKind, Symbol, SymbolId, SymbolKind,
+    TypeKind,
+};
 use crate::symbol_path::GenericSymbolPath;
 use crate::value::Value;
 use crate::{scope, symbol_table};
@@ -48,7 +51,7 @@ impl Signature {
 
     /// A value with no plain rendering is left out rather than shown as bits.
     pub fn to_overridden_string(&self) -> String {
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         let mut ret = symbol.token.text.to_string();
 
         if !self.generic_parameters.is_empty() {
@@ -115,6 +118,15 @@ impl Signature {
         self.generic_parameters.push((id, value));
     }
 
+    fn add_generic_arguments(&mut self, base: &Symbol, arguments: Vec<GenericSymbolPath>) {
+        let params = base.generic_parameters();
+        if arguments.len() == params.len() {
+            for ((name, _), arg) in params.into_iter().zip(arguments) {
+                self.add_generic_parameter(name, arg);
+            }
+        }
+    }
+
     pub fn add_modport_signature(&mut self, id: StrId, sig: Signature) {
         self.modport_signatures.push((id, sig));
     }
@@ -127,7 +139,21 @@ impl Signature {
 
     pub fn from_path(context: &mut Context, mut path: GenericSymbolPath) -> Option<Self> {
         let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
-        path.resolve_imported(scope, &define_context, None);
+
+        // A function is converted as part of the component the conversion
+        // started from, so the arguments of a global function are spelled as
+        // seen from there.
+        if let (Some(current), Some(root)) = (context.current_namespace(), context.root_namespace())
+        {
+            // Imports are those around the call, which can be in a block of `current`.
+            path.resolve_imported(scope, &define_context, None);
+            path.qualify_global_function_arguments(&current, &root);
+        }
+
+        // Apply generic maps before unaliasing: an alias reached through a
+        // generic parameter bound by a proto package is the one of the package
+        // given as its argument, not the proto one.
+        let mut path = context.resolve_path(path);
         path.unalias(None);
 
         let symbol = symbol_table::resolve(&path).ok()?;
@@ -165,8 +191,15 @@ impl Signature {
                 }
                 Self::new(symbol.found.id)
             }
-            SymbolKind::AliasModule(x) if x.is_proto => {
-                let symbol = symbol_table::resolve(&x.target).ok()?;
+            SymbolKind::AliasModule(AliasModuleProperty {
+                target,
+                is_proto: true,
+            })
+            | SymbolKind::AliasInterface(AliasInterfaceProperty {
+                target,
+                is_proto: true,
+            }) => {
+                let symbol = symbol_table::resolve(target).ok()?;
                 return Some(Signature::new(symbol.found.id));
             }
             _ => return None,
@@ -177,9 +210,9 @@ impl Signature {
 
             for (i, id) in symbol.full_path.iter().enumerate() {
                 let path_symbol = if (i + 1) == symbol.full_path.len() {
-                    symbol_table::get(sig.symbol).unwrap()
+                    symbol_table::get_rc(sig.symbol).unwrap()
                 } else {
-                    symbol_table::get(*id).unwrap()
+                    symbol_table::get_rc(*id).unwrap()
                 };
 
                 // Apply default value
@@ -187,7 +220,9 @@ impl Signature {
                 let n_args = path.paths[i].arguments.len();
                 for (_, default_value) in params.iter().skip(n_args) {
                     if let Some(default_value) = &default_value.default_value {
-                        path.paths[i].arguments.push(default_value.clone())
+                        let mut arg = default_value.clone();
+                        arg.qualify_default_argument(&path_symbol, &namespace);
+                        path.paths[i].arguments.push(arg)
                     }
                 }
 
@@ -210,44 +245,64 @@ impl Signature {
                 // Apply generic map
                 let path = context.resolve_path(path);
 
-                if let Some((found, full_path)) =
+                let function = symbol_table::get_rc(sig.symbol).unwrap();
+                if function.is_global_function() {
+                    // Take the arguments from the call. The instance is registered
+                    // by the name seen from the namespace it is emitted into, which
+                    // can differ from the one seen from the root caller.
+                    let arguments = path.paths.last().unwrap().arguments.iter();
+                    let arguments = arguments
+                        .map(|x| context.canonical_generic_argument(x))
+                        .collect();
+                    sig.add_generic_arguments(&function, arguments);
+                } else if let Some((found, full_path)) =
                     symbol_table::resolve_generic_structural(&path, path.paths[0].base.id)
                         .ok()
                         .map(|r| (r.found.clone(), r.full_path.clone()))
                 {
                     let current_namespace = context.current_namespace();
                     for id in &full_path {
-                        let symbol = symbol_table::get(*id).unwrap();
+                        let symbol = symbol_table::get_rc(*id).unwrap();
                         let SymbolKind::GenericInstance(inst) = &symbol.kind else {
                             continue;
                         };
 
-                        let base = symbol_table::get(inst.base).unwrap();
-                        let params = base.generic_parameters();
-                        // A global function instance is shared by every caller
-                        // passing the same argument text, so its arguments name
-                        // the first caller's symbols.
-                        let arguments = match path.paths.last() {
-                            Some(x) if base.is_global_function() => x
-                                .arguments
-                                .iter()
-                                .map(|x| context.canonical_generic_argument(x))
-                                .collect(),
-                            _ => inst.arguments.clone(),
-                        };
-                        if arguments.len() == params.len() {
-                            for (i, (name, _)) in params.iter().enumerate() {
-                                let mut arg = arguments[i].clone();
-                                if let Some(current_namespace) = &current_namespace {
-                                    arg.append_namespace_path(current_namespace, &base.namespace);
-                                }
-                                sig.add_generic_parameter(*name, arg);
+                        let base = symbol_table::get_rc(inst.base).unwrap();
+                        let mut arguments = inst.arguments.clone();
+                        if let Some(current_namespace) = &current_namespace {
+                            for arg in &mut arguments {
+                                arg.append_namespace_path(current_namespace, &base.namespace);
                             }
                         }
+                        sig.add_generic_arguments(&base, arguments);
                     }
 
                     sig.full_path
                         .append(&mut found.inner_namespace().paths.to_vec());
+                }
+            }
+        } else {
+            // Known template arguments still size nested interfaces. Symbolic
+            // caller arguments cannot be substituted by name in the callee.
+            let path = context.resolve_path(path);
+            for map in path.to_generic_maps() {
+                for (name, arg) in map.map {
+                    let literal = if arg.to_literal().is_some() {
+                        Some(arg)
+                    } else if let Ok(symbol) = symbol_table::resolve(&arg)
+                        && let SymbolKind::GenericParameter(parameter) = &symbol.found.kind
+                    {
+                        parameter
+                            .default_value
+                            .as_ref()
+                            .filter(|value| value.to_literal().is_some())
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(literal) = literal {
+                        sig.add_generic_parameter(name, literal);
+                    }
                 }
             }
         }
@@ -301,7 +356,7 @@ impl Signature {
             ret.map.insert(*key, val.clone());
         }
 
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         symbol.eval_generic_consts(&mut ret);
 
         vec![ret]
@@ -309,7 +364,7 @@ impl Signature {
 
     pub fn namespace(&self) -> Namespace {
         if self.full_path.is_empty() {
-            let symbol = symbol_table::get(self.symbol).unwrap();
+            let symbol = symbol_table::get_rc(self.symbol).unwrap();
             symbol.inner_namespace()
         } else {
             let mut ret = Namespace::new();
@@ -325,7 +380,7 @@ impl Signature {
 
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let symbol = symbol_table::get(self.symbol).unwrap();
+        let symbol = symbol_table::get_rc(self.symbol).unwrap();
         let mut ret = symbol.token.text.to_string();
 
         for x in &self.generic_parameters {
@@ -339,7 +394,7 @@ impl fmt::Display for Signature {
 fn write_stable_symbol(id: SymbolId, ret: &mut String) {
     use std::fmt::Write;
 
-    let symbol = symbol_table::get(id).unwrap();
+    let symbol = symbol_table::get_rc(id).unwrap();
     let _ = write!(ret, "{}::{}", symbol.namespace, symbol.token.text);
 }
 

@@ -8,6 +8,7 @@ pub mod connect_operation_table;
 pub mod conv;
 pub mod definition_table;
 pub mod driver_check;
+pub mod export_description;
 pub mod fragment_cache;
 pub mod fragment_codec;
 pub mod generic_inference_table;
@@ -18,6 +19,7 @@ pub mod literal_table;
 pub mod msb_table;
 pub mod multi_sources;
 pub mod namespace;
+pub mod post_pass1_scope;
 pub mod range_table;
 pub mod reference_table;
 pub mod reset_value_table;
@@ -36,8 +38,12 @@ mod utils;
 pub mod value;
 pub mod wavedrom;
 pub use analyzer::Analyzer;
-pub use analyzer_error::{AnalyzerError, CachedDiagnostic, InstanceNote};
+pub use analyzer_error::{AnalyzerError, CachedDiagnostic, InstanceNote, SuggestedFix};
+pub mod diagnostic_docs {
+    include!(concat!(env!("OUT_DIR"), "/diagnostic_docs.rs"));
+}
 pub use conv::Context;
+pub use diagnostic_docs::{DIAGNOSTIC_DOCS, DiagnosticDoc};
 #[cfg(test)]
 mod tests;
 

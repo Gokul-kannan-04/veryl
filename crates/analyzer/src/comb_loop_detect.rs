@@ -2199,6 +2199,7 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
                 }
                 Factor::SystemFunctionCall(call) => match &call.kind {
                     SystemFunctionKind::Onehot(input)
+                    | SystemFunctionKind::IsUnknown(input)
                     | SystemFunctionKind::Signed(input)
                     | SystemFunctionKind::Unsigned(input)
                     | SystemFunctionKind::Readmemh(input, _) => self.eval(&input.0),
@@ -2207,6 +2208,8 @@ impl<'a, 's, 'c> InstanceActualAnalysis<'a, 's, 'c> {
                     | SystemFunctionKind::Clog2(_)
                     | SystemFunctionKind::Display(_)
                     | SystemFunctionKind::Write(_)
+                    | SystemFunctionKind::Sformatf(_)
+                    | SystemFunctionKind::Sformat(..)
                     | SystemFunctionKind::Assert { .. }
                     | SystemFunctionKind::Finish => {}
                 },

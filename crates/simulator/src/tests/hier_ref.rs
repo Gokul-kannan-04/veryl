@@ -190,6 +190,85 @@ fn hier_ref_get_var_hierarchical_path() {
     }
 }
 
+/// `Simulator::get_var` addresses an instance in a generate block by its full
+/// path, as testbench references do, and not by the instance name alone, which
+/// its siblings share.
+#[test]
+fn get_var_through_generate_blocks() {
+    let code = r#"
+    module Leaf #(
+        param V: u32 = 0,
+    ) (
+        clk: input  clock   ,
+        x  : input  logic<8>,
+        o  : output logic<8>,
+    ) {
+        // A register: the storage of a net nothing reads may be stale.
+        var v: logic<8>;
+        always_ff {
+            v = x + V;
+        }
+        assign o = v;
+    }
+    module Mid (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+    ) {
+        for i in 0..2 :g {
+            for j in 0..2 :h {
+                inst u: Leaf #(V: i * 2 + j) (clk, x, o: o[i * 2 + j]);
+            }
+        }
+    }
+    module Top (
+        clk: input  clock       ,
+        x  : input  logic<8>    ,
+        o  : output logic<8> [4],
+        p  : output logic<8>    ,
+        q  : output logic<8>    ,
+    ) {
+        inst m: Mid (clk, x, o);
+        if 1 == 1 :c {
+            inst u: Leaf #(V: 4) (clk, x, o: p);
+        }
+        inst u: Leaf #(V: 5) (clk, x, o: q);
+    }
+    "#;
+    let paths = [
+        ("m.g[0].h[0].u", 0),
+        ("m.g[0].h[1].u", 1),
+        ("m.g[1].h[0].u", 2),
+        ("m.g[1].h[1].u", 3),
+        ("c.u", 4),
+        ("u", 5),
+    ];
+    for config in Config::all() {
+        let ir = analyze_top(code, &config, "Top").unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0x10, 8, false));
+        let clk = sim.get_clock("clk").unwrap();
+        sim.step(&clk);
+        for (path, offset) in paths {
+            assert_eq!(
+                sim.get_var(&format!("{path}.v")),
+                Some(Value::new(0x10 + offset, 8, false)),
+                "{path} config={config:?}"
+            );
+        }
+        for path in [
+            "m.u.v",
+            "m.g[0].u.v",
+            "m.h[0].u.v",
+            "m.g[2].h[0].u.v",
+            "m.g[0].h[0].v",
+            "g[0].h[0].u.v",
+        ] {
+            assert_eq!(sim.get_var(path), None, "{path} config={config:?}");
+        }
+    }
+}
+
 #[test]
 fn hier_ref_no_shadowing_by_nested_inst_name() {
     // A testbench-local struct variable that happens to share its name with
@@ -519,6 +598,225 @@ fn hier_ref_generate_block_through_inst() {
             $assert(dut.u_mid.g_leaf[0].u_leaf.mem == 32'hcafe_0000, "g0");
             $assert(dut.u_mid.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "g1");
         "#,
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_generate_block_through_if_generate() {
+    // An `if` generate block (`g`) has no index, but the hop must still
+    // descend into it so the generate labels below its instance fold.
+    // The genvar of a testbench generate block is a constant index.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GEmpty (
+        clk: input clock,
+    ) {{
+        #[allow(unused_variable)]
+        var mem: logic<32>;
+        assign mem = 32'hdead_beef;
+    }}
+
+    module GIfTop (
+        clk: input clock,
+    ) {{
+        for v in 0..2 :g_v {{
+            if v == 0 :g {{
+                inst u: GMid (clk);
+            }} else {{
+                inst u: GEmpty (clk);
+            }}
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GIfTop (clk);
+
+        for p in 0..2 :g_p {{
+            initial {{
+                clk.next();
+                $assert(dut.g_v[0].g.u.g_leaf[p].u_leaf.mem == 32'hcafe_0000 + p, "if");
+            }}
+        }}
+
+        initial {{
+            clk.next();
+            $assert(dut.g_v[1].g.u.mem == 32'hdead_beef, "else");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_generate_block_through_else_branch() {
+    // Every branch of an `if` generate is addressed by the first branch's
+    // label; the generate block below must fold whichever branch is live.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GEmpty (
+        clk: input clock,
+    ) {{
+        #[allow(unused_variable)]
+        var mem: logic<32>;
+        assign mem = 32'hdead_beef;
+    }}
+
+    module GElseTop (
+        clk: input clock,
+    ) {{
+        for v in 0..3 :g_v {{
+            if v == 2 :g {{
+                inst u: GEmpty (clk);
+            }} else if v == 1 {{
+                inst u: GMid (clk);
+            }} else {{
+                inst u: GMid (clk);
+            }}
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GElseTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else");
+            $assert(dut.g_v[1].g.u.g_leaf[1].u_leaf.mem == 32'hcafe_0001, "else if");
+            $assert(dut.g_v[2].g.u.mem == 32'hdead_beef, "if");
+            $finish();
+        }}
+    }}
+    "#
+    );
+    let results = run_hier_test(&code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_below_else_branch_ignores_first_branch_symbols() {
+    // The first branch declares a generate block and a scalar under the names
+    // the live branch uses for an array and a vector; the references must
+    // follow the live branch.
+    let code = r#"
+    module FirstBranch (
+        clk: input clock,
+    ) {
+        for i in 0..2 :g_mem {
+            #[allow(unused_variable)]
+            var x: logic<8>;
+            assign x = i;
+        }
+        #[allow(unused_variable)]
+        var flag: logic;
+        assign flag = 1;
+    }
+
+    module LiveBranch (
+        clk: input clock,
+    ) {
+        #[allow(unused_variable)]
+        var g_mem: logic<8> [2];
+        assign g_mem[0] = 8'h10;
+        assign g_mem[1] = 8'h11;
+        #[allow(unused_variable)]
+        var flag: logic<8>;
+        assign flag = 8'h02;
+    }
+
+    module ElseTop (
+        clk: input clock,
+    ) {
+        for v in 0..1 :g_v {
+            if v == 1 :g {
+                inst u: FirstBranch (clk);
+            } else {
+                inst u: LiveBranch (clk);
+            }
+        }
+    }
+
+    #[test(hier_test)]
+    module hier_test {
+        inst clk: $tb::clock_gen;
+        inst dut: ElseTop (clk);
+
+        initial {
+            clk.next();
+            $assert(dut.g_v[0].g.u.g_mem[1] == 8'h11, "array");
+            $assert(dut.g_v[0].g.u.flag[1] == 1'b1, "vector");
+            $finish();
+        }
+    }
+    "#;
+    let results = run_hier_test(code);
+    assert!(!results.is_empty());
+    for (config, result, _) in results {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
+}
+
+#[test]
+fn hier_ref_named_generate_block() {
+    // A plain named block is a scope of its own, as in SystemVerilog: two
+    // blocks may declare the same names, reached as `dut.g_a.x`/`dut.g_b.x`.
+    let code = format!(
+        r#"
+    {GEN_HIER_DUT}
+
+    module GNamedTop (
+        clk: input clock,
+    ) {{
+        :g_a {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00aa;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00aa);
+        }}
+        :g_b {{
+            #[allow(unused_variable)]
+            var x: logic<32>;
+            assign x = 32'h0000_00bb;
+            inst u_leaf: GLeaf (clk, i_val: 32'hcafe_00bb);
+        }}
+    }}
+
+    #[test(hier_test)]
+    module hier_test {{
+        inst clk: $tb::clock_gen;
+        inst dut: GNamedTop (clk);
+
+        initial {{
+            clk.next();
+            $assert(dut.g_a.x == 32'h0000_00aa, "a.x");
+            $assert(dut.g_b.x == 32'h0000_00bb, "b.x");
+            $assert(dut.g_a.u_leaf.mem == 32'hcafe_00aa, "a.mem");
+            $assert(dut.g_b.u_leaf.mem == 32'hcafe_00bb, "b.mem");
+            $finish();
+        }}
+    }}
+    "#
     );
     let results = run_hier_test(&code);
     assert!(!results.is_empty());
@@ -1224,10 +1522,12 @@ fn hier_ref_runtime_select_past_the_variable() {
         inst clk: $tb::clock_gen;
         inst rst: $tb::reset_gen(clk);
 
-        var din: logic<4>;
-        var idx: logic<2>;
-        var g  : logic<24> [8];
-        var e  : logic<24> [4];
+        var din : logic<4>;
+        var idx : logic<2>;
+        #[allow(unused_variable)]
+        var past: logic<3>;
+        var g   : logic<24> [8];
+        var e   : logic<24> [4];
 
         inst dut: Top (clk, rst, din);
 
@@ -1238,6 +1538,7 @@ fn hier_ref_runtime_select_past_the_variable() {
             // Read out of the DUT so the index is not comptime: that is what
             // puts the select on the runtime-index build site.
             idx = dut.u_sub.sel;
+            past = 0;
             for i in 0..8 {{
                 g[i] = dut.u_sub.wide[24 * i+:24];
             }}
@@ -1259,11 +1560,15 @@ fn hier_ref_runtime_select_past_the_variable() {
 
     // Compared straight out of the read: a stored copy would already have
     // dropped the x that tells a clipped read from an unbounded one.
+    // A runtime index: a loop index past the variable is rejected by the
+    // analyzer as out of range for every value.
     let exact = r#"for i in 4..8 {
-                $assert(dut.u_sub.wide[24 * i+:24] == 24'h0, "wholly past");
+                past = i;
+                $assert(dut.u_sub.wide[24 * past+:24] == 24'h0, "wholly past");
             }
             for i in 2..4 {
-                $assert(dut.u_sub.arr[idx][24 * i+:24] == 24'h0, "element wholly past");
+                past = i;
+                $assert(dut.u_sub.arr[idx][24 * past+:24] == 24'h0, "element wholly past");
             }"#;
 
     let mut ran = (0, 0);
@@ -1292,4 +1597,23 @@ fn hier_ref_runtime_select_past_the_variable() {
         }
     }
     assert!(ran.0 > 0 && ran.1 > 0, "both states must be covered");
+}
+
+#[test]
+fn hier_ref_call_argument_under_short_circuit() {
+    let code = hier_testbench(
+        r#"$assert(!(din == 4'h0 && g(dut.u_sub.internal_reg)), "and");
+           $assert(din == 4'h1 || g(dut.u_sub.internal_reg), "or");
+           $assert((if din == 4'h0 ? g(dut.u_sub.internal_reg) : 1'b1), "tern");"#,
+    )
+    .replace(
+        "initial {",
+        r#"function g (a: input logic<4>) -> logic {
+            return a == 4'h2;
+        }
+        initial {"#,
+    );
+    for (config, result, _) in run_hier_test(&code) {
+        assert_eq!(result, TestResult::Pass, "config: {config:?}");
+    }
 }

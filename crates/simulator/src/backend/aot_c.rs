@@ -29,6 +29,12 @@ pub fn force_disable_localize() {
     emit::force_disable_localize();
 }
 
+/// How many simulation threads run at once, which sizes the background
+/// compile pool; call before the first simulation is built.
+pub fn set_sim_threads(n: usize) {
+    emit::set_sim_threads(n);
+}
+
 /// Hands the AOT-C compiles still queued to a detached runner; call at exit.
 pub fn detach_pending_compiles() {
     emit::detach_pending_compiles();
@@ -52,13 +58,18 @@ impl AotCBackend {
 
 /// Probe `cc --version` (honoring `VERYL_AOT_CC`).  Used by
 /// `Config::all()` to skip this backend on hosts without a compiler.
+/// Memoized: the test harness asks once per test, and spawning the
+/// compiler is slow on macOS and Windows.
 pub fn cc_available() -> bool {
-    let cc = std::env::var("VERYL_AOT_CC").unwrap_or_else(|_| "cc".to_string());
-    std::process::Command::new(cc)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let cc = std::env::var("VERYL_AOT_CC").unwrap_or_else(|_| "cc".to_string());
+        std::process::Command::new(cc)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }
 
 impl Backend for AotCBackend {
@@ -130,6 +141,10 @@ impl CompiledWhole for AotCWhole {
 
     fn dataflow_ff_marked(&self) -> bool {
         self.dataflow_ff_marked
+    }
+
+    fn ready(&self) -> bool {
+        self.cell.get().is_some()
     }
 
     fn try_dispatch(&self, ff: *const u8, comb: *mut u8, log: *mut u8) -> DispatchOutcome {

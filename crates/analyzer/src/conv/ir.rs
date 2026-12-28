@@ -1,6 +1,6 @@
 use crate::conv::checker::alias::{AliasType, check_alias_target};
-use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::generic::check_generic_bound;
+use crate::conv::checker::import::check_file_scope_import;
 use crate::conv::checker::proto::check_proto;
 use crate::conv::utils::{
     check_module_with_unevaluable_generic_parameters, get_component, get_component_body,
@@ -12,6 +12,7 @@ use crate::namespace::DefineContext;
 use crate::symbol::SymbolKind;
 use crate::symbol_table;
 use crate::{HashMap, ir_error};
+use std::sync::Arc;
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::*;
 
@@ -145,6 +146,7 @@ impl Conv<&Veryl> for ir::Ir {
                     DescriptionItem::ImportDeclaration(x) => {
                         let _: IrResult<ir::DeclarationBlock> =
                             Conv::conv(context, x.import_declaration.as_ref());
+                        check_file_scope_import(context, x.import_declaration.as_ref());
                     }
                     _ => (),
                 }
@@ -239,7 +241,7 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             && !x.is_proto
         {
             context.push_namespace(symbol.found.inner_namespace());
-            context.in_test_module = x.test.is_some();
+            context.in_test_module = x.test.is_some() || x.testbench;
             if context.in_test_module {
                 context.body_names = Some(std::sync::Arc::new(identifiers_in(module_declaration)));
             }
@@ -327,23 +329,13 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
                     if let Ok(block) = ret {
                         blocks[i] = block.0;
                     }
+                    // Logic of the interfaces instantiated by the item.
+                    blocks[i].append(&mut context.drain_declarations());
                 }
             }
             for mut block in blocks {
                 declarations.append(&mut block);
             }
-        }
-
-        // This check must be after default clock/reset are registered in context
-        if let (Some(clock), Some(reset)) =
-            (context.get_default_clock(), context.get_default_reset())
-        {
-            check_clock_domain(
-                &mut context,
-                &clock.0.comptime,
-                &reset.0.comptime,
-                &module_declaration.module.module_token.token,
-            );
         }
 
         declarations.retain(|x| !x.is_null());
@@ -380,7 +372,6 @@ impl Conv<(&ModuleDeclaration, bool)> for ir::Module {
             write_summary,
             declarations,
             suppress_unassigned: false,
-            per_decl_refs: HashMap::default(),
             assign_tokens: HashMap::default(),
             ff_table: ir::FfTable::default(),
             tb_handles,
@@ -429,8 +420,13 @@ impl Conv<&InterfaceDeclaration> for () {
             for item in items {
                 match item {
                     InterfaceItem::GenerateItem(x) => {
-                        let _: IrResult<ir::DeclarationBlock> =
+                        let block: IrResult<ir::DeclarationBlock> =
                             Conv::conv(context, x.generate_item.as_ref());
+                        if let Ok(block) = block {
+                            for x in block.0 {
+                                context.insert_declaration(x);
+                            }
+                        }
                     }
                     InterfaceItem::MixinDeclaration(x) => {
                         let _: IrResult<()> = Conv::conv(context, x.mixin_declaration.as_ref());
@@ -468,8 +464,18 @@ impl Conv<&InterfaceDeclaration> for ir::Interface {
         let functions = context.drain_functions();
         let modports = context.drain_modports();
 
-        let variables = variables
-            .extract_if(|_, v| v.affiliation != Affiliation::Function)
+        let declarations = context.drain_declarations();
+
+        let local_variables = variables
+            .extract_if(|_, v| {
+                matches!(
+                    v.affiliation,
+                    Affiliation::Function
+                        | Affiliation::AlwaysComb
+                        | Affiliation::AlwaysFf
+                        | Affiliation::StatementBlock
+                )
+            })
             .collect();
 
         upper_context.inherit(&mut context);
@@ -483,6 +489,8 @@ impl Conv<&InterfaceDeclaration> for ir::Interface {
             variables,
             functions,
             modports,
+            declarations: Arc::new(declarations),
+            local_variables: Arc::new(local_variables),
         })
     }
 }
@@ -609,7 +617,6 @@ impl Conv<&ProtoModuleDeclaration> for ir::Module {
             write_summary: ir::WriteSummary::default(),
             declarations: vec![],
             suppress_unassigned: false,
-            per_decl_refs: HashMap::default(),
             assign_tokens: HashMap::default(),
             ff_table: ir::FfTable::default(),
             tb_handles: ir::TbHandles::default(),

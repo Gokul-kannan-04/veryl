@@ -160,7 +160,7 @@ pub fn collect_meta_units_tree(
     out: &mut Vec<(isize, isize)>,
 ) {
     collect_meta_units_map(&node.variable_meta, use_4state, out);
-    for child in &node.children {
+    for child in node.children.iter() {
         collect_meta_units_tree(child, use_4state, out);
     }
 }
@@ -184,7 +184,7 @@ pub fn expand_compiled_blocks(stmts: &mut Vec<ProtoStatement>) {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts.drain(..) {
         match s {
-            ProtoStatement::CompiledBlock(cb) => out.extend(
+            ProtoStatement::CompiledBlock(cb) if !cb.shared => out.extend(
                 std::sync::Arc::try_unwrap(cb.original_stmts).unwrap_or_else(|a| (*a).clone()),
             ),
             other => out.push(other),
@@ -208,14 +208,24 @@ fn cb_comb_span(cb: &CompiledBlockStatement) -> Option<(isize, isize)> {
     for off in cb.input_offsets.iter().chain(cb.output_offsets.iter()) {
         visit(off);
     }
-    let mut ins = vec![];
-    let mut outs = vec![];
-    for s in cb.original_stmts.iter() {
-        ins.clear();
-        outs.clear();
-        s.gather_variable_offsets(&mut ins, &mut outs);
-        for off in ins.iter().chain(outs.iter()) {
-            visit(off);
+    if let Some(h) = &cb.hier {
+        // The whole region, so every class of the instance merges into one
+        // unit with the comb variables only its events name.
+        let (a, b) = h.region;
+        if a < b {
+            visit(&VarOffset::Comb(a + cb.comb_delta_bytes));
+            visit(&VarOffset::Comb(b - 1 + cb.comb_delta_bytes));
+        }
+    } else {
+        let mut ins = vec![];
+        let mut outs = vec![];
+        for s in cb.original_stmts.iter() {
+            ins.clear();
+            outs.clear();
+            s.gather_variable_offsets(&mut ins, &mut outs);
+            for off in ins.iter().chain(outs.iter()) {
+                visit(off);
+            }
         }
     }
     if lo == isize::MAX {
@@ -242,7 +252,7 @@ fn collect_cb_units(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) {
 /// Every comb store's footprint: a store covering several units must keep
 /// them adjacent.  Reads stay inside the variable they name, and
 /// runtime-indexed stores are in `collect_dynamic_spans`.
-fn collect_write_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) {
+pub(crate) fn collect_write_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) {
     for s in stmts {
         match s {
             ProtoStatement::Assign(a) => {
@@ -263,7 +273,10 @@ fn collect_write_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) 
             }
             ProtoStatement::For(x) => collect_write_spans(&x.body, out),
             ProtoStatement::SequentialBlock(b) => collect_write_spans(b, out),
-            ProtoStatement::CompiledBlock(cb) => collect_write_spans(&cb.original_stmts, out),
+            ProtoStatement::CompiledBlock(cb) => match &cb.hier {
+                Some(h) => h.summary.spans(&h.summary.write_spans, cb, out),
+                None => collect_write_spans(&cb.original_stmts, out),
+            },
             _ => {}
         }
     }
@@ -274,7 +287,7 @@ fn collect_write_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) 
 /// the allocation stays contiguous — its full extent must be ONE unit.  For
 /// loop counters are collected too (no gather form mentions them, but the
 /// loop driver writes them every iteration).
-fn collect_dynamic_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) {
+pub(crate) fn collect_dynamic_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>) {
     fn expr(e: &ProtoExpression, out: &mut Vec<(isize, isize)>) {
         match e {
             ProtoExpression::DynamicVariable {
@@ -310,6 +323,19 @@ fn collect_dynamic_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>
             }
             ProtoExpression::HierVariable(_) | ProtoExpression::Value { .. } => {}
             ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => expr(x, out),
+            ProtoExpression::StringBytes {
+                x, dynamic_select, ..
+            } => {
+                expr(x, out);
+                if let Some(d) = dynamic_select {
+                    expr(&d.index_expr, out);
+                }
+            }
+            ProtoExpression::String { op, .. } => {
+                for x in op.children() {
+                    expr(x, out);
+                }
+            }
             ProtoExpression::Binary { x, y, .. } => {
                 expr(x, out);
                 expr(y, out);
@@ -380,7 +406,10 @@ fn collect_dynamic_spans(stmts: &[ProtoStatement], out: &mut Vec<(isize, isize)>
                 collect_dynamic_spans(&x.body, out);
             }
             ProtoStatement::SequentialBlock(b) => collect_dynamic_spans(b, out),
-            ProtoStatement::CompiledBlock(cb) => collect_dynamic_spans(&cb.original_stmts, out),
+            ProtoStatement::CompiledBlock(cb) => match &cb.hier {
+                Some(h) => h.summary.spans(&h.summary.dynamic_spans, cb, out),
+                None => collect_dynamic_spans(&cb.original_stmts, out),
+            },
             _ => {}
         }
     }
@@ -634,6 +663,37 @@ pub fn build_schedule(
     Some(sched)
 }
 
+/// Moves a template node through `sched` by its deltas alone, when every comb
+/// offset its statements name moves by the same amount; `false` otherwise.
+pub fn shift_hier_events(h: &mut crate::ir::ProtoHierEvents, sched: &CombLayoutSchedule) -> bool {
+    let seen = std::cell::RefCell::new(Vec::new());
+    for s in h.stmts.iter() {
+        let mut t = s.clone();
+        t.remap_offsets_with(&|o| {
+            if let VarOffset::Comb(c) = o {
+                seen.borrow_mut().push(c);
+            }
+            o
+        });
+    }
+    let mut shift = None;
+    for c in seen.into_inner() {
+        let at = c + h.comb_delta;
+        let d = sched.translate(at) - at;
+        match shift {
+            None => shift = Some(d),
+            Some(x) if x == d => {}
+            Some(_) => return false,
+        }
+    }
+    h.comb_delta += shift.unwrap_or(0);
+    for (from, to) in &mut h.inputs {
+        *from = sched.translate_off(*from);
+        *to = sched.translate_off(*to);
+    }
+    true
+}
+
 /// Rewrite every comb offset in `stmts` through the schedule.
 /// `CompiledBlock`s shift rigidly (their whole span is one unit by
 /// construction, so a single delta is exact).
@@ -651,6 +711,8 @@ fn apply_one(
 ) {
     match s {
         ProtoStatement::CompiledBlock(cb) => rigid_shift(cb, sched),
+        // Moved by `shift_hier_events` beforehand.
+        ProtoStatement::HierEvents(_) => {}
         ProtoStatement::SequentialBlock(body) => {
             for t in body {
                 apply_one(t, sched, f);
@@ -731,12 +793,49 @@ pub fn translate_meta_map(metas: &mut HashMap<VarId, VariableMeta>, sched: &Comb
     }
 }
 
-/// `translate_meta_map` over a whole child-module tree.
-pub fn translate_meta_tree(node: &mut ModuleVariableMeta, sched: &CombLayoutSchedule) {
+type MetaList = std::sync::Arc<Vec<ModuleVariableMeta>>;
+
+/// Translated child lists by the address of their source.  An entry holds its
+/// source weakly: that keeps the address from being reused without keeping
+/// the source's metadata alive once no build holds it.
+pub type MetaMemo = HashMap<usize, (std::sync::Weak<Vec<ModuleVariableMeta>>, MetaList)>;
+
+/// Drop the entries whose source no build holds any more: none can hand it
+/// in again, so keeping its translation would retain every finished build's
+/// metadata.
+pub fn prune_meta_memo(memo: &mut MetaMemo) {
+    memo.retain(|_, (src, _)| src.strong_count() > 0);
+}
+
+/// `translate_meta_map` over a whole child-module tree.  Every child list is
+/// memoized, so a subtree that later builds reuse is translated once per
+/// `memo`; `prune_meta_memo` drops the lists nobody else holds.
+pub fn translate_meta_shared(
+    node: &mut ModuleVariableMeta,
+    sched: &CombLayoutSchedule,
+    memo: &mut MetaMemo,
+) {
     translate_meta_map(&mut node.variable_meta, sched);
-    for child in &mut node.children {
-        translate_meta_tree(child, sched);
+    let src = &node.children;
+    let key = std::sync::Arc::as_ptr(src) as usize;
+    if let Some((_, done)) = memo.get(&key) {
+        node.children = std::sync::Arc::clone(done);
+        return;
     }
+    let done: MetaList = std::sync::Arc::new(
+        src.iter()
+            .map(|c| {
+                let mut c = c.clone();
+                translate_meta_shared(&mut c, sched, memo);
+                c
+            })
+            .collect(),
+    );
+    memo.insert(
+        key,
+        (std::sync::Arc::downgrade(src), std::sync::Arc::clone(&done)),
+    );
+    node.children = done;
 }
 
 #[cfg(test)]
@@ -750,6 +849,37 @@ mod tests {
             hot_units: 0,
             total_units: 0,
         }
+    }
+
+    fn meta(children: Vec<ModuleVariableMeta>) -> ModuleVariableMeta {
+        ModuleVariableMeta {
+            name: Default::default(),
+            hierarchy: vec![],
+            is_test: false,
+            variable_meta: Default::default(),
+            children: std::sync::Arc::new(children),
+            nodump: false,
+        }
+    }
+
+    #[test]
+    fn memo_keeps_only_lists_a_later_build_can_hand_in() {
+        let s = sched(vec![], 0);
+        // Held by the session, as a reused subtree's list is.
+        let shared = meta(vec![]);
+        let mut memo = MetaMemo::default();
+        for _ in 0..4 {
+            prune_meta_memo(&mut memo);
+            // One build: its own list, with a nested list of its own and the
+            // shared subtree below it.
+            let build = meta(vec![meta(vec![meta(vec![])]), shared.clone()]);
+            let mut node = build.clone();
+            translate_meta_shared(&mut node, &s, &mut memo);
+            assert!(memo.contains_key(&(std::sync::Arc::as_ptr(&build.children) as usize)));
+        }
+        prune_meta_memo(&mut memo);
+        assert_eq!(memo.len(), 1);
+        assert!(memo.contains_key(&(std::sync::Arc::as_ptr(&shared.children) as usize)));
     }
 
     #[test]
@@ -900,7 +1030,7 @@ mod tests {
     /// space.
     #[test]
     fn for_counter_gets_a_unit() {
-        let for_stmt = ProtoStatement::For(crate::ir::statement::ProtoForStatement {
+        let for_stmt = ProtoStatement::For(Box::new(crate::ir::statement::ProtoForStatement {
             var_offset: VarOffset::Comb(0x40),
             var_width: 32,
             var_native_bytes: 8,
@@ -913,7 +1043,7 @@ mod tests {
                 step: 1,
             },
             body: vec![],
-        });
+        }));
         let unified = vec![assign(0, 0), for_stmt];
         let events = HashMap::default();
         let sched = build_schedule(&[(0, 4)], &unified, &events, &[], 0x48).unwrap();

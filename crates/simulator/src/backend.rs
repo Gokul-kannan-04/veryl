@@ -35,8 +35,8 @@ pub type LocalizeInfo = (crate::HashSet<isize>, Vec<(isize, usize, isize)>);
 pub use aot_c::AotCBackend;
 #[cfg(not(target_family = "wasm"))]
 pub use cranelift::CraneliftBackend;
-pub(crate) use registry::compile_plans_parallel;
 pub use registry::{BackendRegistry, ChunkOutput, ChunkPlan};
+pub(crate) use registry::{compile_plans_budgeted, compile_plans_parallel};
 
 /// A backend that may compile pre-JIT `ProtoStatement`s into native code.
 /// All compile methods return `Option` so a backend can decline any
@@ -104,6 +104,11 @@ pub trait CompiledWhole: Send + Sync {
     /// Whether every log push that can change an FF a dataflow cell reads
     /// marks the readers itself.
     fn dataflow_ff_marked(&self) -> bool {
+        false
+    }
+
+    /// Whether the function already runs: no dispatch will fall back.
+    fn ready(&self) -> bool {
         false
     }
 }

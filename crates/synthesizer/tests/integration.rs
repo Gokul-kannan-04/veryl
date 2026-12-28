@@ -948,6 +948,46 @@ fn unsigned_divide_4bit() {
 }
 
 #[test]
+fn division_and_remainder_preserve_operands_for_narrow_outputs() {
+    let code = r#"
+        module Top(
+            a: input logic<3>, b: input logic<3>,
+            quotient: output logic<2>, remainder: output logic<2>,
+        ) {
+            assign quotient = a / b;
+            assign remainder = a % b;
+        }
+    "#;
+    let (ir, top) = analyze(code, "Top");
+    let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+    let ports: std::collections::HashMap<_, _> = gate
+        .ports
+        .iter()
+        .map(|p| (p.name.to_string(), &p.nets))
+        .collect();
+    for a in 0..8u32 {
+        for b in 1..8u32 {
+            let mut inputs = std::collections::HashMap::new();
+            for (name, value) in [("a", a), ("b", b)] {
+                for (bit, &net) in ports[name].iter().enumerate() {
+                    inputs.insert(net, value & (1 << bit) != 0);
+                }
+            }
+            let mut memo = std::collections::HashMap::new();
+            for (name, expected) in [("quotient", a / b), ("remainder", a % b)] {
+                let actual = ports[name]
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |word, (bit, &net)| {
+                        word | (u32::from(eval_net(&gate, net, &inputs, &mut memo)) << bit)
+                    });
+                assert_eq!(actual, expected & 3, "{name}: a={a} b={b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn unsigned_modulo_4bit() {
     let code = r#"
         module Top (
@@ -1631,6 +1671,55 @@ fn variable_shift_right_amount_saturates() {
         "expected 9-12 select-like cells (Mux2+And2+And3), got {}",
         select_cells
     );
+}
+
+#[test]
+fn right_shifts_preserve_the_left_operand_for_narrow_outputs() {
+    let code = r#"
+        module Top(
+            x: input logic<3>, sx: input signed logic<3>, amount: input logic<3>,
+            logical: output logic<2>, logical_one: output logic<2>,
+            arithmetic: output logic<2>, arithmetic_one: output logic<2>,
+        ) {
+            assign logical = x >> amount;
+            assign logical_one = x >> 3'd1;
+            assign arithmetic = sx >>> amount;
+            assign arithmetic_one = sx >>> 3'd1;
+        }
+    "#;
+    let (ir, top) = analyze(code, "Top");
+    let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+    let ports: std::collections::HashMap<_, _> = gate
+        .ports
+        .iter()
+        .map(|p| (p.name.to_string(), &p.nets))
+        .collect();
+    for x in 0..8i32 {
+        let signed = if x < 4 { x } else { x - 8 };
+        for amount in 0..8 {
+            let mut inputs = std::collections::HashMap::new();
+            for (name, value) in [("x", x), ("sx", x), ("amount", amount)] {
+                for (bit, &net) in ports[name].iter().enumerate() {
+                    inputs.insert(net, value & (1 << bit) != 0);
+                }
+            }
+            let mut memo = std::collections::HashMap::new();
+            for (name, expected) in [
+                ("logical", x >> amount),
+                ("logical_one", x >> 1),
+                ("arithmetic", signed >> amount),
+                ("arithmetic_one", signed >> 1),
+            ] {
+                let actual = ports[name]
+                    .iter()
+                    .enumerate()
+                    .fold(0i32, |word, (bit, &net)| {
+                        word | (i32::from(eval_net(&gate, net, &inputs, &mut memo)) << bit)
+                    });
+                assert_eq!(actual, expected & 3, "{name}: x={x} amount={amount}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -5968,5 +6057,87 @@ fn reset_value_literal() {
             .find(|p| format!("{}", p.name) == name)
             .unwrap();
         assert_eq!(port.nets, [exp], "{name}");
+    }
+}
+
+/// A packed dimension is `[N-1:0]`, so the first item of an array literal is its
+/// highest index, whether the literal is assigned, kept in a ternary arm or
+/// passed to a function. An unpacked dimension is `[0:N-1]`, so there it is the
+/// lowest.
+#[test]
+fn packed_array_literal_puts_first_item_into_highest_index() {
+    let code = r#"
+        module Top (
+            a:         input  logic<2>,
+            b:         input  logic<2>,
+            s:         input  logic   ,
+            assign_hi: output logic<2>,
+            assign_lo: output logic<2>,
+            comb_hi:   output logic<2>,
+            comb_lo:   output logic<2>,
+            call_hi:   output logic<2>,
+            element_hi: output logic<2>,
+            element_lo: output logic<2>,
+            ternary:   output logic<4>,
+            nested:    output logic<8>,
+        ) {
+            function f (x: input logic<2, 2>) -> logic<2> {
+                return x[1];
+            }
+            var p: logic<2, 2>;
+            var r: logic<2, 2>;
+            var t: logic<2, 2>;
+            var m: logic<2, 2> [2];
+            var g: logic<2, 2, 2>;
+            always_comb {
+                g    = 0;
+                g[1] = '{a, b};
+            }
+            assign element_hi = g[1][1];
+            assign element_lo = g[1][0];
+            assign p = '{a, b};
+            always_comb {
+                r = '{a, b};
+                t = if s ? '{a, b} : '{b, a};
+                m = if s ? '{'{a, b}, '{b, a}} : '{'{b, a}, '{a, b}};
+            }
+            assign assign_hi = p[1];
+            assign assign_lo = p[0];
+            assign comb_hi   = r[1];
+            assign comb_lo   = r[0];
+            assign call_hi   = f('{a, b});
+            assign ternary   = t ^ (if s ? {a, b} : {b, a});
+            assign nested    = {m[0], m[1]} ^ (if s ? {a, b, b, a} : {b, a, a, b});
+        }
+    "#;
+    let (ir, top) = analyze(code, "Top");
+    let gate = build_gate_ir(&ir, top).expect("synthesize").module;
+    let port = |name: &str| {
+        gate.ports
+            .iter()
+            .find(|p| p.name.to_string() == name)
+            .unwrap_or_else(|| panic!("port {name} not found"))
+            .nets
+            .clone()
+    };
+    for (out, input) in [
+        ("assign_hi", "a"),
+        ("assign_lo", "b"),
+        ("comb_hi", "a"),
+        ("comb_lo", "b"),
+        ("call_hi", "a"),
+        ("element_hi", "a"),
+        ("element_lo", "b"),
+    ] {
+        assert_eq!(port(out), port(input), "{out}");
+    }
+    for name in ["ternary", "nested"] {
+        for (k, &net) in port(name).iter().enumerate() {
+            assert!(
+                matches!(gate.nets[net as usize].driver, NetDriver::Const(false)),
+                "{name}[{k}] must fold to 0, got {:?}",
+                gate.nets[net as usize].driver
+            );
+        }
     }
 }

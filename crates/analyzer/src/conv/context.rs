@@ -1,4 +1,6 @@
 use crate::analyzer_error::{AnalyzerError, ExceedLimitKind, InstanceNote};
+use crate::attribute::Attribute;
+use crate::attribute_table;
 use crate::conv::checker::modport::is_function_defined_in_interface;
 use crate::conv::conv_profiler::{ConvProfile, ConvProfileGuard};
 use crate::conv::instance::{InstanceHistory, InstanceHistoryError, Reach};
@@ -6,8 +8,8 @@ use crate::conv::package_const::{PackageConstCache, PackageConstKey, PackageCons
 use crate::conv::unit_cache::{self, ChildReach, UnitEvent};
 use crate::ir::{
     Component, Comptime, Declaration, Expression, FfClock, FfReset, FuncPath, Function,
-    InstanceIndex, Interface, IrResult, ShapeRef, Signature, Statement, Type, VarId, VarIndex,
-    VarKind, VarPath, VarSelect, Variable, VariableInfo,
+    InstanceIndex, Interface, IrResult, Rebind, ShapeRef, Signature, Statement, Type, VarId,
+    VarIndex, VarKind, VarPath, VarSelect, Variable, VariableInfo,
 };
 use crate::namespace::Namespace;
 use crate::scope;
@@ -20,7 +22,7 @@ use crate::value::MaskCache;
 use crate::{HashMap, HashSet};
 use miette::Result;
 use std::sync::{Arc, Mutex};
-use veryl_parser::resource_table::StrId;
+use veryl_parser::resource_table::{self, StrId};
 use veryl_parser::token_range::TokenRange;
 use veryl_parser::veryl_grammar_trait::{ComponentInstantiation, Identifier};
 use veryl_parser::veryl_token::Token;
@@ -38,6 +40,24 @@ pub struct Config {
     pub evaluate_size_limit: usize,
     pub evaluate_array_limit: usize,
     pub defines: HashSet<StrId>,
+    pub define_values: HashMap<StrId, StrId>,
+}
+
+impl Config {
+    /// Takes defines written as `NAME` or `NAME=VALUE`.
+    pub fn set_defines<T: AsRef<str>>(&mut self, defines: &[T]) {
+        self.defines.clear();
+        self.define_values.clear();
+        for define in defines {
+            let (name, value) = veryl_metadata::split_define(define.as_ref());
+            let name = resource_table::insert_str(name);
+            self.defines.insert(name);
+            if let Some(value) = value {
+                self.define_values
+                    .insert(name, resource_table::insert_str(value));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +125,17 @@ impl GenericArgumentKey {
     }
 }
 
+/// Function conversions cached within one generate block. A body converted
+/// there binds that block's declarations, so the entry must not outlive it,
+/// and an outer entry hidden by a re-declared name comes back on exit.
+#[derive(Default)]
+struct ScopedFunctions {
+    /// A function body, which declares no function or instance of its own.
+    is_function_body: bool,
+    inserted: Vec<FuncPath>,
+    shadowed: Vec<(FuncPath, VarId)>,
+}
+
 #[derive(Clone, Debug)]
 struct FunctionEffectFrame {
     path: FuncPath,
@@ -123,6 +154,7 @@ impl Default for Config {
             evaluate_size_limit: 1024 * 1024,
             evaluate_array_limit: 128,
             defines: HashSet::default(),
+            define_values: HashMap::default(),
         }
     }
 }
@@ -239,7 +271,7 @@ pub struct Context {
     analysis_transactions: Vec<AnalysisTransaction>,
     hierarchy: Vec<StrId>,
     hierarchical_variables: Vec<Vec<VarPath>>,
-    hierarchical_functions: Vec<Vec<FuncPath>>,
+    hierarchical_functions: Vec<ScopedFunctions>,
     shadowed_variables: HashMap<VarPath, Vec<(VarId, Comptime)>>,
     affiliation: Vec<Affiliation>,
     overrides: Vec<ParameterOverride>,
@@ -785,6 +817,7 @@ impl Context {
 
         // store variable shadowed by inner-scope variable
         if let Some(x) = shadowed {
+            self.shadow_member_functions(&path);
             self.shadowed_variables
                 .entry(path)
                 .and_modify(|v| v.push(x.clone()))
@@ -792,11 +825,64 @@ impl Context {
         }
     }
 
-    pub fn insert_func_path(&mut self, path: FuncPath) -> VarId {
+    /// `in_generate_block` tells whether the function is declared inside a
+    /// generate block rather than directly in its component.
+    pub fn insert_func_path(&mut self, path: FuncPath, in_generate_block: bool) -> VarId {
         let id = self.var_id;
-        self.func_paths.insert(path, id);
+        if path.path.0.is_empty() && !in_generate_block {
+            self.func_paths.insert(path, id);
+        } else {
+            self.insert_scoped_func_path(path, id);
+        }
         self.var_id.inc();
         id
+    }
+
+    fn insert_scoped_func_path(&mut self, path: FuncPath, id: VarId) {
+        if self.func_paths.insert(path.clone(), id).is_some() {
+            return;
+        }
+        // A member function lives as long as its instance, which may be
+        // declared outside the current block; keeping it there lets every
+        // iteration of a generate loop share one conversion.
+        let declared = if path.path.0.is_empty() {
+            None
+        } else {
+            self.hierarchical_variables
+                .iter()
+                .rposition(|x| x.iter().any(|x| x.starts_with(&path.path.0)))
+        };
+        let scope = declared.or_else(|| {
+            self.hierarchical_functions
+                .iter()
+                .rposition(|x| !x.is_function_body)
+        });
+        if let Some(scope) = scope {
+            self.hierarchical_functions[scope].inserted.push(path);
+        }
+    }
+
+    /// Hide the cached member functions of an outer instance whose name `path`
+    /// now re-declares, so that a call in this scope converts against the inner one.
+    fn shadow_member_functions(&mut self, path: &VarPath) {
+        // An instance member path has the instance name and the member.
+        if path.0.len() < 2 {
+            return;
+        }
+        let Some(scope) = self.hierarchical_functions.last_mut() else {
+            return;
+        };
+        let hidden: Vec<_> = self
+            .func_paths
+            .keys()
+            .filter(|x| !x.path.0.is_empty() && path.starts_with(&x.path.0))
+            .cloned()
+            .collect();
+        for x in hidden {
+            if let Some(id) = self.func_paths.remove(&x) {
+                scope.shadowed.push((x, id));
+            }
+        }
     }
 
     pub fn insert_variable(&mut self, id: VarId, mut variable: Variable) {
@@ -831,6 +917,15 @@ impl Context {
         if !decl.is_null() {
             self.declarations.push(decl);
         }
+    }
+
+    /// Runs `f` without reporting its diagnostics, for re-evaluating an
+    /// expression whose diagnostics were already reported.
+    pub fn without_errors<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let suppressed = std::mem::replace(&mut self.errors.suppressed, true);
+        let ret = f(self);
+        self.errors.suppressed = suppressed;
+        ret
     }
 
     pub fn insert_error(&mut self, mut error: AnalyzerError) {
@@ -962,7 +1057,12 @@ impl Context {
             if !path.path.starts_with(&base.0) {
                 path.path.add_prelude(&base.0);
             }
-            self.func_paths.insert(path, id);
+            // Package functions bind nothing of the calling scope.
+            if base.0.is_empty() {
+                self.func_paths.insert(path, id);
+            } else {
+                self.insert_scoped_func_path(path, id);
+            }
         }
 
         // A package function converted along does not touch the members, so
@@ -1028,7 +1128,7 @@ impl Context {
         modport: Option<StrId>,
         clock_domain: ClockDomain,
         token: TokenRange,
-    ) {
+    ) -> HashMap<VarId, VarId> {
         let mut inserted = HashSet::default();
 
         let modport_members = if let Some(x) = &modport {
@@ -1064,6 +1164,9 @@ impl Context {
             // override token, affiliation to interface instance
             variable.token = token;
             variable.affiliation = self.get_affiliation();
+            // `#[nodump]` on the instance covers the members, on top of any
+            // the interface itself marks.
+            variable.nodump |= attribute_table::contains(&token.beg, Attribute::NoDump);
 
             inserted.insert(variable.path.clone());
             let comptime = Comptime::from_type(variable.r#type.clone(), clock_domain, token);
@@ -1090,6 +1193,107 @@ impl Context {
                 }
             }
         }
+
+        id_map
+    }
+
+    /// Copy the logic of an interface body into this module, once per
+    /// instance. `members` is what `extract_interface_member` returned for the
+    /// instance named `base`.
+    pub fn extract_interface_body(
+        &mut self,
+        base: StrId,
+        array: &ShapeRef,
+        component: &Interface,
+        members: &HashMap<VarId, VarId>,
+        token: TokenRange,
+    ) {
+        if component.declarations.is_empty() {
+            return;
+        }
+        let Some(total) = array.total() else {
+            self.insert_declaration(Declaration::Unsupported(token));
+            return;
+        };
+
+        // Functions defined in the interface have one body per instance, which
+        // a call selects by position.
+        let replicated: HashSet<VarId> = component
+            .functions
+            .iter()
+            .filter(|(_, x)| {
+                !array.is_empty() && is_function_defined_in_interface(x.path.sig.symbol)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+
+        let mut functions = HashMap::default();
+        let mut called = vec![];
+        for i in 0..total {
+            let position = if array.is_empty() {
+                vec![]
+            } else {
+                array.position(i)
+            };
+            for decl in component.declarations.iter() {
+                let mut decl = decl.clone();
+                let mut next_id = self.var_id;
+                let mut rebind = Rebind::new(
+                    members,
+                    &position,
+                    &component.local_variables,
+                    &replicated,
+                    &mut functions,
+                    &mut called,
+                    &mut next_id,
+                );
+                let rebound = rebind.declaration(&mut decl);
+                let locals = std::mem::take(&mut rebind.locals);
+                self.var_id = next_id;
+                if rebound.is_none() {
+                    self.insert_declaration(Declaration::Unsupported(token));
+                    continue;
+                }
+                for (id, mut variable) in locals {
+                    variable.path.add_prelude(&[base]);
+                    self.insert_variable(id, variable);
+                }
+                self.insert_declaration(decl);
+            }
+        }
+
+        // `extract_function` replicates the bodies, so members take no
+        // position here.
+        let mut function_context = Context::default();
+        while let Some(id) = called.pop() {
+            let mut next_id = self.var_id;
+            let function = component.functions.get(&id).cloned().and_then(|mut x| {
+                x.id = functions[&id];
+                for body in &mut x.functions {
+                    let mut rebind = Rebind::new(
+                        members,
+                        &[],
+                        &component.local_variables,
+                        &replicated,
+                        &mut functions,
+                        &mut called,
+                        &mut next_id,
+                    );
+                    rebind.function_body(body)?;
+                    function_context
+                        .variables
+                        .extend(std::mem::take(&mut rebind.locals));
+                }
+                Some(x)
+            });
+            self.var_id = next_id;
+            if let Some(function) = function {
+                function_context.functions.insert(function.id, function);
+            } else {
+                self.insert_declaration(Declaration::Unsupported(token));
+            }
+        }
+        self.extract_function(&mut function_context, &VarPath::new(base), array);
     }
 
     pub fn inc_select_dim(&mut self) {
@@ -1256,7 +1460,14 @@ impl Context {
     pub fn push_hierarchy(&mut self, x: StrId) {
         self.hierarchy.push(x);
         self.hierarchical_variables.push(vec![]);
-        self.hierarchical_functions.push(vec![]);
+        self.hierarchical_functions.push(ScopedFunctions::default());
+    }
+
+    pub fn push_function_hierarchy(&mut self, x: StrId) {
+        self.push_hierarchy(x);
+        if let Some(scope) = self.hierarchical_functions.last_mut() {
+            scope.is_function_body = true;
+        }
     }
 
     /// The current generate-block prefix (e.g. `["g_leaf[0]"]`), the same prefix
@@ -1279,10 +1490,12 @@ impl Context {
                 }
             }
         }
-        let drops = self.hierarchical_functions.pop();
-        if let Some(drops) = drops {
-            for x in drops {
+        if let Some(scope) = self.hierarchical_functions.pop() {
+            for x in scope.inserted {
                 self.func_paths.remove(&x);
+            }
+            for (x, id) in scope.shadowed {
+                self.func_paths.insert(x, id);
             }
         }
     }
@@ -1364,6 +1577,11 @@ impl Context {
         self.namespaces.last().cloned()
     }
 
+    /// The namespace of the root caller.
+    pub fn root_namespace(&self) -> Option<Namespace> {
+        self.namespaces.first().cloned()
+    }
+
     pub fn canonical_generic_argument(&mut self, arg: &GenericSymbolPath) -> GenericSymbolPath {
         match GenericArgumentKey::new(arg) {
             Some(key) => self
@@ -1377,6 +1595,28 @@ impl Context {
 
     pub fn find_path(&self, path: &VarPath) -> Option<(VarId, Comptime)> {
         self.var_paths.get(path).cloned()
+    }
+
+    /// Whether `path` names a package member while something other than that
+    /// package is being converted, as a package constant named in a package
+    /// struct is. The variable table holds the converted scope's names, so a
+    /// local sharing the name must not answer for such a path.
+    pub fn is_foreign_package_member(&self, path: &GenericSymbolPath) -> bool {
+        let Some(current) = self.namespaces.last() else {
+            return false;
+        };
+        let Ok(symbol) = symbol_table::resolve(path) else {
+            return false;
+        };
+        let Some(head) = symbol
+            .full_path
+            .first()
+            .and_then(|x| symbol_table::get_rc(*x))
+        else {
+            return false;
+        };
+        head.get_parent().is_some_and(|x| x.is_package(true))
+            && head.namespace.paths != current.paths
     }
 
     pub fn get_variable(&self, id: &VarId) -> Option<Variable> {

@@ -2,6 +2,51 @@ use super::*;
 use crate::output_buffer;
 
 #[test]
+fn module_parameters_forward_through_generic_component() {
+    let code = r#"
+    proto module Contract #(
+        param DEPTH: u32 = 8,
+    ) (depth: output logic<32>);
+
+    module Cell for Contract #(
+        param DEPTH: u32 = 8,
+    ) (depth: output logic<32>) {
+        assign depth = DEPTH;
+    }
+
+    module Parent::<ENTRIES: u32 = 32, CELL: Contract = Cell> (
+        constant_depth: output logic<32>,
+        expression_depth: output logic<32>,
+    ) {
+        const SETS: u32 = ENTRIES / 4;
+        inst constant_child: CELL #(DEPTH: SETS) (depth: constant_depth);
+        inst expression_child: CELL #(DEPTH: ENTRIES / 4) (depth: expression_depth);
+    }
+
+    module Top (
+        c128: output logic<32>, e128: output logic<32>,
+        c256: output logic<32>, e256: output logic<32>,
+    ) {
+        inst p128: Parent::<128> (constant_depth: c128, expression_depth: e128);
+        inst p256: Parent::<256> (constant_depth: c256, expression_depth: e256);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (port, expected) in [("c128", 32), ("e128", 32), ("c256", 64), ("e256", 64)] {
+            assert_eq!(
+                sim.get(port).unwrap(),
+                Value::new(expected, 32, false),
+                "{port}, {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn guarded_loop_local_is_produced_before_each_read() {
     let code = r#"
     module Reduce (
@@ -1317,9 +1362,8 @@ fn struct_constructor_wide_member_offset() {
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
 
-        crate::assert_buffer::reset();
         sim.step(&Event::Initial);
-        assert!(!crate::assert_buffer::has_fatal(), "{config:?}");
+        assert!(!sim.status.has_fatal(), "{config:?}");
     }
 }
 
@@ -2456,7 +2500,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
 
     // 2. Byte lane of a RUNTIME-indexed wide element: `mem[idx][7:0] <= b`
     //    over 320-bit elements.
-    let dyn_lane = ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+    let dyn_lane = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
         dst_base: VarOffset::Ff(0x2000),
         dst_stride: 40,
         dst_num_elements: 8,
@@ -2468,7 +2512,7 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         expr: val(8),
         dst_ff_current_base_offset: 0x1800,
         comb_direct: false,
-    });
+    }));
 
     // 3. Runtime-indexed 92-bit element of a 64 x 92 packed array: the stride
     //    is not a whole number of words and the window is wider than one.
@@ -2476,14 +2520,15 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         dst: VarOffset::Ff(0x3000),
         dst_width: 5888,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2.clone()),
             elem_width: 92,
             window: 92,
             num_elements: 64,
-        }),
+            limit: None,
+        })),
         rhs_select: None,
         expr: val(92),
         dst_ff_current_offset: 0x2800,
@@ -2498,14 +2543,15 @@ fn wide_ff_select_covered_by_aot_c_event_emitter() {
         dst: VarOffset::Ff(0x5000),
         dst_width: 1536,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(idx2),
             elem_width: 1,
             window: 32,
             num_elements: 1536,
-        }),
+            limit: None,
+        })),
         rhs_select: None,
         expr: val(32),
         dst_ff_current_offset: 0x4800,
@@ -3774,6 +3820,100 @@ fn inst_port_default_value_connected_not_folded() {
 }
 
 #[test]
+fn inst_array_port_default_value() {
+    // An unpacked array input port takes an array literal as its default,
+    // which an unconnected instance reads element by element.
+    let code = r#"
+    module Sub (
+        i_a: input  logic<8> [4] = '{default: 8'h5a}         ,
+        i_b: input  logic<8> [4] = '{8'h1, 8'h2, 8'h3, 8'h4},
+        o_a: output logic<8>                                 ,
+        o_b: output logic<8>                                 ,
+    ) {
+        assign o_a = i_a[0] ^ i_a[3] ^ i_b[2];
+        assign o_b = i_b[0] + i_b[3];
+    }
+
+    module Top (
+        o_open_a: output logic<8>,
+        o_open_b: output logic<8>,
+        o_conn_b: output logic<8>,
+    ) {
+        var arr: logic<8> [4];
+        assign arr = '{8'h10, 8'h20, 8'h30, 8'h40};
+        inst s_open: Sub (
+            o_a: o_open_a,
+            o_b: o_open_b,
+        );
+        inst s_conn: Sub (
+            i_b: arr     ,
+            o_a: _       ,
+            o_b: o_conn_b,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_open_a").unwrap(), Value::new(0x03, 8, false));
+        assert_eq!(sim.get("o_open_b").unwrap(), Value::new(0x05, 8, false));
+        assert_eq!(sim.get("o_conn_b").unwrap(), Value::new(0x50, 8, false));
+    }
+}
+
+#[test]
+fn inst_multi_dim_array_port_default_value() {
+    // A multi-dimensional array port and an array of structs take their
+    // defaults element by element in the same row-major order.
+    let code = r#"
+    package Pkg {
+        struct Pair {
+            hi: logic<4>,
+            lo: logic<4>,
+        }
+    }
+
+    module Sub (
+        i_m: input  logic<8>  [2, 3] = '{'{8'h1, 8'h2, 8'h3}, '{8'h4, 8'h5, 8'h6}},
+        i_s: input  Pkg::Pair [2]    = '{default: 8'hc3}                         ,
+        o_m: output logic<8>                                                     ,
+        o_s: output logic<8>                                                     ,
+    ) {
+        assign o_m = {i_m[0][2], 4'h0} | i_m[1][0];
+        assign o_s = {i_s[1].lo, i_s[0].hi};
+    }
+
+    module Top (
+        o_m: output logic<8>,
+        o_s: output logic<8>,
+    ) {
+        inst s: Sub (
+            o_m,
+            o_s,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        assert_eq!(sim.get("o_m").unwrap(), Value::new(0x34, 8, false));
+        assert_eq!(sim.get("o_s").unwrap(), Value::new(0x3c, 8, false));
+    }
+}
+
+#[test]
 fn inst_array_input_port() {
     let code = r#"
     module Top (
@@ -4183,7 +4323,7 @@ fn array_slice_negative_index_does_not_alias_a_large_array() {
 #[test]
 fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
     let code = r#"
-    module Top(clk: input clock, rst: input reset, seed: input logic<8>, o: output logic<8>) {
+    module Top(clk: input clock, rst: input reset, index: input logic, seed: input logic<8>, o: output logic<8>) {
         var data: logic<8>[2];
         var selected: logic<8>[2];
         always_ff {
@@ -4192,7 +4332,7 @@ fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
                 selected = '{0, 0};
             } else {
                 data = '{seed, seed + 1};
-                selected = data[0-:2];
+                selected = data[index-:2];
             }
         }
         assign o = selected[1];
@@ -4202,6 +4342,7 @@ fn array_slice_partial_out_of_bounds_keeps_ff_reads() {
         let mut sim = Simulator::new(analyze(code, &config), None);
         let clk = sim.get_clock("clk").unwrap();
         let rst = sim.get_reset("rst").unwrap();
+        sim.set("index", Value::new(0, 1, false));
         sim.step_reset(&clk, &rst);
         let mut expected = 0;
         for seed in [10, 50, 100] {
@@ -4353,11 +4494,11 @@ fn array_slice_narrow_index_agrees_in_constants_and_at_runtime() {
                constant: output {kind}<16>, called: output {kind}<16>,
                runtime: output {kind}<16>) {{
         const TABLE: {kind}<8>[64] = '{{42 repeat 64}};
-        const PAIR: {kind}<8>[2] = TABLE[1'b0-:2];
+        const PAIR: {kind}<8>[2] = TABLE[1'b1-:2];
         function pair(x: input {kind}<8>[2]) -> {kind}<16> {{
             return {{x[1], x[0]}};
         }}
-        const CALLED: {kind}<16> = pair(TABLE[1'b0-:2]);
+        const CALLED: {kind}<16> = pair(TABLE[1'b1-:2]);
         assign constant = {{PAIR[1], PAIR[0]}};
         assign called = CALLED;
         var data: {kind}<8>[64];
@@ -4380,10 +4521,12 @@ fn array_slice_narrow_index_agrees_in_constants_and_at_runtime() {
                     sim.set("seed", Value::new(seed, 8, false));
                     sim.set("index", Value::new(index, 1, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
+                    // A constant slice below element 0 is rejected, so the
+                    // constant side only covers the in-range slice.
                     for port in ["constant", "called"] {
                         assert_eq!(
                             sim.get(port).unwrap(),
-                            Value::from_u128(42 << 8, invalid_mask, 16, false),
+                            Value::from_u128(42 * 0x101, 0, 16, false),
                             "{kind}, {config:?}, port={port}"
                         );
                     }
@@ -4952,6 +5095,53 @@ b00000000000000000000000001000110 #
 }
 
 #[test]
+fn dump_vcd_custom_timescale() {
+    // A step of 2500ps has no VCD spelling of its own, so it is written as
+    // a 100ps timescale with each timestamp scaled by 25.
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        assign b = a;
+    }
+    "#;
+
+    let timescale: veryl_metadata::WaveFormTimescale = "2500ps".parse().unwrap();
+    for config in Config::all() {
+        dbg!(&config);
+
+        let ir = analyze(code, &config);
+
+        use crate::wave_dumper::WaveDumper;
+        let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dumper = WaveDumper::new_vcd_with_timescale(
+            Box::new(crate::wave_dumper::SharedVec(dump_buf.clone())),
+            timescale,
+        );
+        let mut sim = Simulator::new(ir, Some(dumper));
+
+        for i in 0..3 {
+            sim.set("a", Value::new(i + 1, 8, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            sim.time += 1;
+        }
+
+        drop(sim);
+        let dump = String::from_utf8(
+            std::sync::Arc::try_unwrap(dump_buf)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dump.starts_with("$timescale 100 ps $end\n"), "{dump}");
+        let times: Vec<&str> = dump.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(times, ["#0", "#25", "#50"]);
+    }
+}
+
+#[test]
 fn inlined_function_per_callsite_scratch_in_continuous_assign() {
     // Regression: a user function inlined more than once in a SINGLE
     // continuous-assign expression shared its body's combinational scratch
@@ -5203,6 +5393,7 @@ fn dump_vcd_generic_function() {
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
         sim.time += 1;
+        assert_eq!(sim.get("c").unwrap(), Value::new(11, 32, false));
 
         drop(sim);
         let dump = String::from_utf8(
@@ -5216,9 +5407,232 @@ fn dump_vcd_generic_function() {
         assert!(!dump.contains("::<"), "VCD should not contain '::<'");
         assert!(!dump.contains('>'), "VCD should not contain '>'");
         assert!(
-            dump.contains("Add1_32"),
-            "VCD should contain sanitized generic function name 'Add1_32'"
+            !dump.contains("Add1"),
+            "VCD should not dump generic function variables:\n{dump}"
         );
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" c $end"), "{dump}");
+    }
+}
+
+#[test]
+fn dump_vcd_omits_function_variables() {
+    let code = r#"
+    package Pkg {
+        function pkg_add (
+            p_arg: input logic<8>,
+        ) -> logic<8> {
+            var p_tmp: logic<8>;
+            p_tmp = p_arg + 2;
+            return p_tmp;
+        }
+    }
+
+    interface Bus {
+        var base: logic<8>;
+        function if_add (
+            i_arg: input logic<8>,
+        ) -> logic<8> {
+            let i_tmp: logic<8> = i_arg + base;
+            return i_tmp;
+        }
+    }
+
+    function global_add (
+        g_arg: input logic<8>,
+    ) -> logic<8> {
+        var g_tmp: logic<8>;
+        g_tmp = g_arg + 3;
+        return g_tmp;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        x: output logic<8>,
+        y: output logic<8>,
+        z: output logic<8>,
+    ) {
+        inst bus: Bus;
+        assign bus.base = 8'd10;
+
+        function add1 (
+            v: input logic<8>,
+        ) -> logic<8> {
+            var t: logic<8>;
+            t = v + 1;
+            return t;
+        }
+
+        assign x = add1(a) + add1(a + 8'd5);
+        assign y = Pkg::pkg_add(a) + global_add(a);
+        assign z = bus.if_add(a);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 4, &["x", "y", "z"]);
+        for forbidden in [
+            "add1",
+            " v $end",
+            " t $end",
+            " return $end",
+            "pkg_add",
+            "p_arg",
+            "p_tmp",
+            "global_add",
+            "g_arg",
+            "g_tmp",
+            "if_add",
+            "i_arg",
+            "i_tmp",
+        ] {
+            assert!(
+                !dump.contains(forbidden),
+                "VCD should not contain function item `{forbidden}`:\n{dump}"
+            );
+        }
+        assert!(dump.contains(" a $end"), "{dump}");
+        assert!(dump.contains(" x $end"), "{dump}");
+        assert!(dump.contains(" y $end"), "{dump}");
+        assert!(dump.contains(" z $end"), "{dump}");
+        assert!(dump.contains(" base $end"), "{dump}");
+        assert_eq!(values[0], Value::new((4 + 1) + (9 + 1), 8, false));
+        assert_eq!(values[1], Value::new((4 + 2) + (4 + 3), 8, false));
+        assert_eq!(values[2], Value::new(4 + 10, 8, false));
+    }
+}
+
+/// Runs one step of `code` with `a` driven and returns the VCD it dumped
+/// together with the values of `outputs`.
+fn run_dump_vcd(code: &str, config: &Config, a: u64, outputs: &[&str]) -> (String, Vec<Value>) {
+    use crate::wave_dumper::{SharedVec, WaveDumper};
+
+    let ir = analyze(code, config);
+    let dump_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dumper = WaveDumper::new_vcd(Box::new(SharedVec(dump_buf.clone())));
+    let mut sim = Simulator::new(ir, Some(dumper));
+
+    sim.set("a", Value::new(a, 8, false));
+    sim.step(&Event::clock(VarId::SYNTHETIC));
+    sim.time += 1;
+    let values = outputs.iter().map(|x| sim.get(x).unwrap()).collect();
+
+    drop(sim);
+    let dump = String::from_utf8(
+        std::sync::Arc::try_unwrap(dump_buf)
+            .unwrap()
+            .into_inner()
+            .unwrap(),
+    )
+    .unwrap();
+    (dump, values)
+}
+
+#[test]
+fn dump_vcd_nodump_variable() {
+    let code = r#"
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+    ) {
+        #[nodump]
+        var hidden_var: logic<8>;
+        #[nodump]
+        let hidden_let: logic<8> = a + 1;
+        var shown: logic<8>;
+
+        assign hidden_var = a + 2;
+        assign shown      = hidden_var ^ hidden_let;
+        assign b          = shown;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 5, &["b"]);
+        assert!(!dump.contains("hidden"), "{dump}");
+        assert!(dump.contains(" shown $end"), "{dump}");
+        assert!(dump.contains(" b $end"), "{dump}");
+        // Only the waveform changes: the design computes as before.
+        assert_eq!(values[0], Value::new((5 + 2) ^ (5 + 1), 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_instance() {
+    let code = r#"
+    module Mem (
+        i: input  logic<8>,
+        o: output logic<8>,
+    ) {
+        var store: logic<8>;
+        assign store = i + 1;
+        assign o     = store;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst u_hidden: Mem (
+            i: a,
+            o: b,
+        );
+        inst u_shown: Mem (
+            i: a,
+            o: c,
+        );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 7, &["b", "c"]);
+        assert!(!dump.contains("u_hidden"), "{dump}");
+        assert!(dump.contains("$scope module u_shown $end"), "{dump}");
+        assert_eq!(dump.matches(" store $end").count(), 1, "{dump}");
+        assert_eq!(values[0], Value::new(8, 8, false));
+        assert_eq!(values[1], Value::new(8, 8, false));
+    }
+}
+
+#[test]
+fn dump_vcd_nodump_interface_instance() {
+    let code = r#"
+    interface Bus {
+        var data: logic<8>;
+    }
+
+    module Top (
+        a: input  logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+    ) {
+        #[nodump]
+        inst hidden_bus: Bus;
+        inst shown_bus: Bus;
+
+        assign hidden_bus.data = a;
+        assign shown_bus.data  = a + 1;
+        assign b               = hidden_bus.data;
+        assign c               = shown_bus.data;
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+
+        let (dump, values) = run_dump_vcd(code, &config, 3, &["b", "c"]);
+        assert!(!dump.contains("hidden_bus"), "{dump}");
+        assert!(dump.contains("shown_bus"), "{dump}");
+        assert_eq!(values[0], Value::new(3, 8, false));
+        assert_eq!(values[1], Value::new(4, 8, false));
     }
 }
 
@@ -7103,6 +7517,42 @@ fn readmemh_basic() {
         assert!(dump.contains("mem[3] = 8'h28"));
     }
 
+    // The file name can also be a `string` variable, including one whose
+    // length is not known before the simulation starts (an input port).
+    let code = format!(
+        r#"
+    module Sub (path: input string) {{
+        #[allow(initial_assign)]
+        var mem: logic<8> [4];
+        initial {{
+            $readmemh(path, mem);
+            $display("%h %h", mem[0], mem[3]);
+        }}
+    }}
+    #[test(Top)]
+    module Top {{
+        var path: string;
+        #[allow(initial_assign)]
+        var mem: logic<8> [4];
+        inst u: Sub (path: "{hex_path_str}");
+        initial {{
+            path = "{hex_path_str}";
+            $readmemh(path, mem);
+            $display("%h %h", mem[0], mem[3]);
+        }}
+    }}
+    "#
+    );
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze_top(&code, &config, "Top").unwrap();
+        let result = run_native_testbench(ir, None, "Top".to_string()).unwrap();
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(output, "0a 28\n0a 28\n", "config={config:?}");
+    }
+
     let _ = std::fs::remove_file(&hex_path);
 }
 
@@ -8402,6 +8852,11 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
     // `Guarded` is the shape an exact namespace comparison misses: the
     // `#[ifdef]` puts a define context on the parameter's namespace that the
     // component's own namespace does not carry.
+    // `Generic`, `GenericWrap` and `GenericPass` type the parameter with a
+    // generic package parameter's type, which is only known once `PKG` is
+    // bound; `GenericPass` hands its own overridden one down a level.
+    // `TypeParam` and `TypeEnum` type it with a type parameter overridden
+    // alongside it; `TypeEnum`'s default is an enum.
     let code = r#"
     package Pkg {
         struct info_t {
@@ -8409,6 +8864,56 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
             tag : logic<4>,
         }
         const InfoDefault: info_t = info_t'{size: 8, tag: 0};
+        enum kind_t: logic<2> { A, B }
+    }
+
+    proto package DataProto {
+        type data_t;
+    }
+
+    package DataPkg::<W: u32> for DataProto {
+        type data_t = logic<W>;
+    }
+
+    module Generic::<PKG: DataProto> #(
+        param V: PKG::data_t = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
+    }
+
+    module GenericWrap::<PKG: DataProto> (
+        o: output logic<8>,
+    ) {
+        const C: PKG::data_t = 8'h3c;
+        inst u: Generic::<PKG> #( V: C ) ( o );
+    }
+
+    module GenericPass::<PKG: DataProto> #(
+        param V: PKG::data_t = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        inst u: Generic::<PKG> #( V ) ( o );
+    }
+
+    module TypeParam #(
+        param T: type = logic<2>,
+        param V: T    = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
+    }
+
+    module TypeEnum #(
+        param T: type = Pkg::kind_t,
+        param V: T    = Pkg::kind_t::A,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8;
     }
 
     module Direct #(
@@ -8454,10 +8959,20 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
         out_indirect: output logic<8>,
         out_member:   output logic<32>,
         out_guarded:  output logic<8>,
+        out_generic:  output logic<8>,
+        out_gen_wrap: output logic<8>,
+        out_gen_pass: output logic<8>,
+        out_type:     output logic<8>,
+        out_type_enum: output logic<8>,
     ) {
         inst u_direct: Direct #( W: 5, V: 16 ) ( o: out_direct );
         inst u_indirect: Indirect #( A: 4, V: 255 ) ( o: out_indirect );
         inst u_guarded: Guarded #( W: 6, V: 31 ) ( o: out_guarded );
+        inst u_generic: Generic::<DataPkg::<8>> #( V: 8'h5a ) ( o: out_generic );
+        inst u_gen_wrap: GenericWrap::<DataPkg::<8>> ( o: out_gen_wrap );
+        inst u_gen_pass: GenericPass::<DataPkg::<8>> #( V: 8'ha5 ) ( o: out_gen_pass );
+        inst u_type: TypeParam #( T: logic<8>, V: 8'h96 ) ( o: out_type );
+        inst u_type_enum: TypeEnum #( T: logic<8>, V: 8'h96 ) ( o: out_type_enum );
         inst u_member: Member #(
             Info: Pkg::info_t'{ size: 16, tag: 1 },
             D: 32'h00012345,
@@ -8477,12 +8992,22 @@ fn a_parameter_typed_by_another_parameter_takes_the_override() {
                 sim.get("out_indirect").unwrap(),
                 sim.get("out_member").unwrap(),
                 sim.get("out_guarded").unwrap(),
+                sim.get("out_generic").unwrap(),
+                sim.get("out_gen_wrap").unwrap(),
+                sim.get("out_gen_pass").unwrap(),
+                sim.get("out_type").unwrap(),
+                sim.get("out_type_enum").unwrap(),
             ),
             (
                 Value::new(16, 8, false),
                 Value::new(255, 8, false),
                 Value::new(0x00012345, 32, false),
                 Value::new(31, 8, false),
+                Value::new(0x5a, 8, false),
+                Value::new(0x3c, 8, false),
+                Value::new(0xa5, 8, false),
+                Value::new(0x96, 8, false),
+                Value::new(0x96, 8, false),
             )
         );
     }
@@ -8569,6 +9094,89 @@ fn interface_function() {
         let out = sim.get("out").unwrap();
         let exp = Value::new(42, 8, false);
         assert_eq!(out, exp);
+    }
+}
+
+#[test]
+fn function_calls_bind_their_generate_scope() {
+    // Every call below names `u_bus`/`get` alike; each must still read the
+    // declarations of its own generate block.
+    let code = r#"
+    interface BusIf {
+        var data: logic<8>;
+
+        function get() -> logic<8> {
+            return data;
+        }
+    }
+
+    module Top (
+        clk  : input  clock,
+        loop : output logic<3, 8>,
+        nest : output logic<2, 8>,
+        named: output logic<2, 8>,
+        outer: output logic<8>,
+        inner: output logic<8>,
+        after: output logic<8>,
+        funcs: output logic<3, 8>,
+    ) {
+        for i in 0..3 :g_loop {
+            inst u_bus: BusIf;
+            assign u_bus.data = 10 + i;
+            assign loop[i]    = u_bus.get();
+        }
+
+        for i in 0..2 :g_nest {
+            inst u_bus: BusIf;
+            assign u_bus.data = 50 + i;
+            :g_use {
+                assign nest[i] = u_bus.get();
+            }
+        }
+
+        :g_named0 {
+            inst u_bus: BusIf;
+            assign u_bus.data = 20;
+            assign named[0]   = u_bus.get();
+        }
+        :g_named1 {
+            inst u_bus: BusIf;
+            assign u_bus.data = 21;
+            assign named[1]   = u_bus.get();
+        }
+
+        inst u_bus: BusIf;
+        assign u_bus.data = 30;
+        assign outer      = u_bus.get();
+        :g_inner {
+            inst u_bus: BusIf;
+            assign u_bus.data = 31;
+            assign inner      = u_bus.get();
+        }
+        assign after = u_bus.get();
+
+        for i in 0..3 :g_local {
+            let value: logic<8> = 40 + i;
+            function get_value() -> logic<8> {
+                return value;
+            }
+            assign funcs[i] = get_value();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let mut get = |name: &str| sim.get(name).unwrap();
+        assert_eq!(get("loop"), Value::new(0x0c0b0a, 24, false), "{config:?}");
+        assert_eq!(get("nest"), Value::new(0x3332, 16, false), "{config:?}");
+        assert_eq!(get("named"), Value::new(0x1514, 16, false), "{config:?}");
+        assert_eq!(get("outer"), Value::new(30, 8, false), "{config:?}");
+        assert_eq!(get("inner"), Value::new(31, 8, false), "{config:?}");
+        assert_eq!(get("after"), Value::new(30, 8, false), "{config:?}");
+        assert_eq!(get("funcs"), Value::new(0x2a2928, 24, false), "{config:?}");
     }
 }
 
@@ -9393,6 +10001,56 @@ fn struct_constructor_unsized_member_in_array() {
 }
 
 #[test]
+fn struct_constructor_narrows_runtime_members() {
+    let code = r#"
+    module Top (
+        narrow: input logic, count: input logic<7>, address: input logic<64>,
+        selector: input logic<32>, packed_address: output logic<64>,
+        packed_selector: output logic<32>, packed_length: output logic<3>,
+    ) {
+        struct Request {
+            address: logic<64>, selector: logic<32>, size: logic<3>,
+            length: logic<3>, data: logic<512>,
+        }
+        var value: Request;
+        always_comb {
+            value = Request'{
+                address: address, selector: selector, size: if narrow ? 0 : 3,
+                length: if narrow ? 0 : (count - 1) as 3, data: 0,
+            };
+            if narrow { value.address = address; }
+        }
+        assign packed_address = value.address;
+        assign packed_selector = value.selector;
+        assign packed_length = value.length;
+    }
+    "#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("address", Value::new(0x1234_5678_9abc_def0, 64, false));
+        sim.set("selector", Value::new(0xdead_beef, 32, false));
+        for (narrow, count, length) in [(0, 8, 7), (0, 3, 2), (1, 3, 0)] {
+            sim.set("narrow", Value::new(narrow, 1, false));
+            sim.set("count", Value::new(count, 7, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("packed_address").unwrap(),
+                Value::new(0x1234_5678_9abc_def0, 64, false)
+            );
+            assert_eq!(
+                sim.get("packed_selector").unwrap(),
+                Value::new(0xdead_beef, 32, false)
+            );
+            assert_eq!(
+                sim.get("packed_length").unwrap(),
+                Value::new(length, 3, false)
+            );
+        }
+    }
+}
+
+#[test]
 fn struct_constructor_ff() {
     let code = r#"
     module Top (
@@ -9717,10 +10375,9 @@ fn assert_fail() {
     let config = Config::default();
     let ir = analyze(code, &config);
     let mut sim = Simulator::new(ir, None);
-    crate::assert_buffer::reset();
     sim.step(&Event::Initial);
-    assert!(crate::assert_buffer::has_fatal());
-    let msg = crate::assert_buffer::take_failure().unwrap();
+    assert!(sim.status.has_fatal());
+    let msg = sim.status.take_failure().unwrap();
     assert_eq!(msg, "assertion failed");
 }
 
@@ -9758,10 +10415,9 @@ fn assert_with_format_fail() {
     let config = Config::default();
     let ir = analyze(code, &config);
     let mut sim = Simulator::new(ir, None);
-    crate::assert_buffer::reset();
     sim.step(&Event::Initial);
-    assert!(crate::assert_buffer::has_fatal());
-    let msg = crate::assert_buffer::take_failure().unwrap();
+    assert!(sim.status.has_fatal());
+    let msg = sim.status.take_failure().unwrap();
     assert_eq!(msg, "mismatch: a=5 b=9");
 }
 
@@ -9780,10 +10436,9 @@ fn assert_continue_accumulates_failures() {
     let config = Config::default();
     let ir = analyze(code, &config);
     let mut sim = Simulator::new(ir, None);
-    crate::assert_buffer::reset();
     sim.step(&Event::Initial);
-    assert!(!crate::assert_buffer::has_fatal());
-    let msg = crate::assert_buffer::take_failure().unwrap();
+    assert!(!sim.status.has_fatal());
+    let msg = sim.status.take_failure().unwrap();
     assert_eq!(msg, "first\nsecond");
 }
 
@@ -10196,7 +10851,7 @@ fn function_call_array_literal_arg_shapes() {
         function packed_bit (
             x: input logic<2, 2> [2],
         ) -> logic {
-            return x[1][1][1];
+            return x[1][0][0];
         }
 
         function packed_pattern (
@@ -18722,6 +19377,35 @@ fn always_comb_preserves_statement_order() {
     }
 }
 
+// IEEE 1800 9.2.2.2: a variable an always_comb writes is not in its
+// sensitivity, so `c = b` sees `b` from before the block ran.
+#[test]
+fn always_comb_read_ahead_of_write_sees_the_previous_value() {
+    let code = r#"
+    module Top (
+        a: input  logic,
+        c: output logic,
+    ) {
+        var b: logic;
+
+        always_comb {
+            c = b;
+            b = a;
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let mut ir = analyze_top_allowing_unassign_variable(code, &config, "Top").unwrap();
+        ir.skip_settle_converge_check();
+        let mut sim = Simulator::new(ir, None);
+        for (a, c) in [(0, 0), (1, 0), (0, 1)] {
+            sim.set("a", Value::new(a, 1, false));
+            assert_eq!(sim.get("c").unwrap().payload_u64(), c, "a={a} {config:?}");
+        }
+    }
+}
+
 // A function argument is an assignment-like context: the actual is evaluated
 // at the formal's width, so a signed operand is sign-extended before the
 // operator.
@@ -18959,29 +19643,32 @@ fn hazard_block_phantom_cycle_not_a_loop() {
     }
 }
 
-// Regression (#3543): a bitwise operator keeps each result bit tied to the
-// same bit of its operands, so `v[4] = m[8]` with `m = f(v)` reads only
-// `v[8]` and closes no loop.  Inside a child instance `v` is split into the
-// parts it is written by, and `f` then sees their concatenation.
+// Regression (#3543, #3841): a bitwise operator or an `as` cast keeps each
+// result bit tied to the same bit of its operands, so `v[4] = m[8]` with
+// `m = f(v)` reads only `v[8]` and closes no loop.  Inside a child instance
+// `v` is split into the parts it is written by, and `f` then sees their
+// concatenation.
 #[test]
 fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
     type Model = fn(u64) -> u64;
-    let cases: [(&str, Model); 4] = [
-        ("16'h0110 & v", |v| 0x0110 & v),
-        ("16'h0000 | v", |v| v),
-        ("v ^ 16'h00ff", |v| v ^ 0x00ff),
-        ("~v", |v| !v & 0xffff),
+    let cases: [(&str, usize, Model); 6] = [
+        ("16'h0110 & v", 16, |v| 0x0110 & v),
+        ("16'h0000 | v", 16, |v| v),
+        ("v ^ 16'h00ff", 16, |v| v ^ 0x00ff),
+        ("~v", 16, |v| !v & 0xffff),
+        ("v as 16", 16, |v| v),
+        ("v as 32", 32, |v| v),
     ];
 
-    for (expr, f) in cases {
+    for (expr, width, f) in cases {
         let code = format!(
             r#"
     module Core (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         var v: logic<16>;
-        var m: logic<16>;
+        var m: logic<{width}>;
 
         assign m       = {expr};
         assign v[4]    = m[8];
@@ -18993,7 +19680,7 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
 
     module Top (
         a: input  logic<16>,
-        o: output logic<16>,
+        o: output logic<{width}>,
     ) {{
         inst u: Core ( a, o );
     }}
@@ -19009,7 +19696,125 @@ fn bitwise_operator_is_not_a_comb_loop_at_bit_level() {
                     let v = (a & !0x0010) | (((f(a) >> 8) & 1) << 4);
                     sim.set("a", Value::new(a, 16, false));
                     sim.step(&Event::clock(VarId::SYNTHETIC));
-                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), 16, false));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(v), width, false));
+                }
+            }
+        }
+    }
+}
+
+// A truncating cast reads only the bits it keeps: `w = v as 8` does not read
+// `v[12]`, so `v[12] = w[4]` closes no loop.  Inside a child instance `v` is
+// the concatenation of the parts it is written by.  A loop through a kept bit
+// is still found.
+#[test]
+fn truncating_cast_is_not_a_comb_loop_at_bit_level() {
+    for ty in ["logic<16>", "signed logic<16>"] {
+        for (low, looped) in [("a[11:0]", false), ("{a[11:5], ~w[4], a[3:0]}", true)] {
+            let code = format!(
+                r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        var v: {ty};
+        var w: logic<8>;
+
+        assign w        = v as 8;
+        assign v[12]    = w[4];
+        assign v[15:13] = a[15:13];
+        assign v[11:0]  = {low};
+
+        assign o = {{v[15:8], w}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<16>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+            );
+
+            for top in ["Core", "Top"] {
+                for config in Config::all() {
+                    dbg!(ty, low, top, &config);
+                    if looped {
+                        assert!(analyze_top_allowing_comb_loop(&code, &config, top).is_err());
+                        continue;
+                    }
+                    let ir = analyze_top(&code, &config, top).unwrap();
+                    let mut sim = Simulator::new(ir, None);
+                    for a in [0x0000, 0x0010, 0xefef, 0xffff, 0x1234] {
+                        let v = (a & !0x1000) | (((a >> 4) & 1) << 12);
+                        sim.set("a", Value::new(a, 16, false));
+                        sim.step(&Event::clock(VarId::SYNTHETIC));
+                        assert_eq!(sim.get("o").unwrap(), Value::new(v, 16, false));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A concatenation destructure reads only the part of the source each target
+// takes: `x[0]` is `v[12]`, so `v[4] = x[0]` closes no loop.  A sign extension
+// reads the top bit, a select reads its condition whole.
+#[test]
+fn concat_destructure_is_not_a_comb_loop_at_bit_level() {
+    type Model = fn(u64, u64) -> u64;
+    let cases: [(&str, &str, Model); 5] = [
+        ("logic<16>", "{4'h0, v}", |_, v| v),
+        ("logic<16>", "v as 20", |_, v| v),
+        ("signed logic<16>", "v as 20", |_, v| {
+            if v & 0x8000 != 0 { v | 0xf_0000 } else { v }
+        }),
+        ("logic<16>", "{v[3:0], v[15:8] repeat 2}", |_, v| {
+            ((v & 0xf) << 16) | ((v >> 8) << 8) | (v >> 8)
+        }),
+        ("logic<16>", "if a[15] ? {4'h0, v} : {4'hf, v}", |a, v| {
+            if a & 0x8000 != 0 { v } else { v | 0xf_0000 }
+        }),
+    ];
+    for (ty, expr, f) in cases {
+        let code = format!(
+            r#"
+    module Core (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        var v: {ty};
+        var x: logic<8>;
+        var y: logic<12>;
+
+        assign {{x, y}}  = {expr};
+        assign v[4]    = x[0];
+        assign v[15:5] = a[15:5];
+        assign v[3:0]  = a[3:0];
+
+        assign o = {{x, y}};
+    }}
+
+    module Top (
+        a: input  logic<16>,
+        o: output logic<20>,
+    ) {{
+        inst u: Core ( a, o );
+    }}
+    "#
+        );
+
+        for top in ["Core", "Top"] {
+            for config in Config::all() {
+                dbg!(ty, expr, top, &config);
+                let ir = analyze_top(&code, &config, top).unwrap();
+                let mut sim = Simulator::new(ir, None);
+                for a in [0x0000, 0x1000, 0xefef, 0xffff, 0x1234] {
+                    let v = (a & !0x0010) | (((a >> 12) & 1) << 4);
+                    sim.set("a", Value::new(a, 16, false));
+                    sim.step(&Event::clock(VarId::SYNTHETIC));
+                    assert_eq!(sim.get("o").unwrap(), Value::new(f(a, v), 20, false));
                 }
             }
         }
@@ -21092,37 +21897,50 @@ fn iterator_read_in_a_function_keeps_the_loop() {
 /// loop's store must reach that reader within the same settle.
 #[test]
 fn loop_variable_storage_read_outside_the_loop_settles() {
-    let code = r#"
+    for z in ["f()", "i + 1"] {
+        let code = format!(
+            r#"
     module Top (
         a: input  logic<8>,
         o: output logic<8>,
         z: output logic<32>,
-    ) {
+    ) {{
         var i: logic<32>;
         assign i = 7;
-        always_comb {
+        always_comb {{
             o = a;
-            for i in 0..4 {
-                if i == 3 {
+            for i in 0..4 {{
+                if i == 3 {{
                     break;
-                }
+                }}
                 o = o + i;
-            }
-        }
-        function f () -> logic<32> {
+            }}
+        }}
+        function f () -> logic<32> {{
             return i + 1;
-        }
-        assign z = f();
-    }
-    "#;
-    for config in Config::all() {
-        let ir = analyze(code, &config);
-        let mut sim = Simulator::new(ir, None);
-        for a in [0u64, 5, 9] {
-            sim.set("a", Value::new(a, 8, false));
-            sim.step(&Event::clock(VarId::SYNTHETIC));
-            assert_eq!(sim.get("o").unwrap().payload_u64(), a + 3, "{config:?}");
-            assert_eq!(sim.get("z").unwrap().payload_u64(), 4, "{config:?}");
+        }}
+        assign z = {z};
+    }}
+    "#
+        );
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            // A step settles twice, which would hide a reader ordered before
+            // the loop: check a single settle first.
+            sim.set("a", Value::new(5, 8, false));
+            assert_eq!(
+                sim.get("z").unwrap(),
+                Value::new(4, 32, false),
+                "{z} {config:?}"
+            );
+            assert_eq!(sim.get("o").unwrap().payload_u64(), 8, "{z} {config:?}");
+            for a in [0u64, 5, 9] {
+                sim.set("a", Value::new(a, 8, false));
+                sim.step(&Event::clock(VarId::SYNTHETIC));
+                assert_eq!(sim.get("o").unwrap().payload_u64(), a + 3, "{z} {config:?}");
+                assert_eq!(sim.get("z").unwrap().payload_u64(), 4, "{z} {config:?}");
+            }
         }
     }
 }
@@ -21213,6 +22031,7 @@ fn dataflow_cache_keeps_compile_configs_apart() {
         assert_eq!(sim.get("o").unwrap().payload_u64(), 7 ^ 0x5a);
     }
     if let [Some(sync), Some(async_), Some(again)] = &built[..] {
+        let (sync, async_, again) = (&sync.sets[0], &async_.sets[0], &again.sets[0]);
         assert!(
             !std::sync::Arc::ptr_eq(sync, async_),
             "async build reused the sync settle"
@@ -23972,7 +24791,7 @@ fn inst_output_concat_narrower_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24004,7 +24823,7 @@ fn inst_output_concat_wider_than_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -24036,7 +24855,7 @@ fn inst_output_concat_entirely_above_port() {
     for config in Config::all() {
         dbg!(&config);
 
-        let ir = analyze(code, &config);
+        let ir = analyze_top_inner(code, &config, "Top", Allowed::MismatchAssignment, &[]).unwrap();
         let mut sim = Simulator::new(ir, None);
 
         sim.step(&Event::clock(VarId::SYNTHETIC));
@@ -25823,7 +26642,6 @@ fn runtime_stepped_for_stall_guard_terminates() {
     "#;
     for config in Config::all() {
         dbg!(&config);
-        crate::assert_buffer::reset();
         let ir = analyze(code, &config);
         let mut sim = Simulator::new(ir, None);
         sim.set("i_n", Value::new(10, 8, false));
@@ -25835,10 +26653,9 @@ fn runtime_stepped_for_stall_guard_terminates() {
             "config={config:?}"
         );
         assert!(
-            crate::assert_buffer::has_fatal(),
+            sim.status.has_fatal(),
             "non-progressing loop should be reported: config={config:?}"
         );
-        crate::assert_buffer::reset();
     }
 }
 
@@ -27409,6 +28226,97 @@ fn bug8_mixed_comb_ff_array_shift() {
                 "cycle {t}, {tag}: mixed comb/FF array shift diverged from scalar FF chain"
             );
         }
+    }
+}
+
+#[test]
+fn mixed_array_initial_write_preserves_its_neighbor() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var lanes: logic<8> [3];
+        assign lanes[0] = data;
+        always_ff (clk) {
+            lanes[1] = lanes[0];
+            lanes[2] = lanes[1];
+        }
+        initial {
+            lanes[2] = 8'h51;
+            lanes[1] = 8'ha7;
+        }
+        assign value = {lanes[2], lanes[1]};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'h51"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'ha7"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
+        sim.step(&clk);
+        let dump = sim.ir.dump_variables();
+        assert!(dump.contains("lanes[2] = 8'ha7"), "{config:?} {dump}");
+        assert!(dump.contains("lanes[1] = 8'h23"), "{config:?} {dump}");
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
+    }
+}
+
+// An initial block stores into FF slots directly, bypassing the write log, so
+// the comb readers of those FFs must still settle afterwards.
+#[test]
+fn initial_ff_writes_reach_comb_readers() {
+    let code = r#"
+    module Top (
+        clk: input clock,
+        data: input logic<8>,
+        value: output logic<16>,
+    ) {
+        #[allow(initial_assign)]
+        var a: logic<8>;
+        #[allow(initial_assign)]
+        var b: logic<8>;
+        always_ff (clk) {
+            a = data;
+            b = a;
+        }
+        initial {
+            b = 8'h51;
+            a = 8'ha7;
+        }
+        assign value = {b, a};
+    }
+    "#;
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("data", Value::new(0x23, 8, false));
+        sim.step(&Event::Initial);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0x51a7, 16, false),
+            "{config:?}"
+        );
+        sim.step(&clk);
+        assert_eq!(
+            sim.get("value").unwrap(),
+            Value::new(0xa723, 16, false),
+            "{config:?}"
+        );
     }
 }
 
@@ -29210,14 +30118,15 @@ fn wide_dynamic_bit_select_store_gate() {
         dst: VarOffset::Comb(0),
         dst_width,
         select: None,
-        dynamic_select: Some(ProtoDynamicBitSelect {
+        dynamic_select: Some(Box::new(ProtoDynamicBitSelect {
             low_adjust: 0,
             row_elements: None,
             index_expr: Box::new(index.clone()),
             elem_width: 1,
             window,
             num_elements,
-        }),
+            limit: None,
+        })),
         rhs_select: None,
         expr: ProtoExpression::Value {
             value: Value::new(1, 1, false),
@@ -31570,8 +32479,7 @@ fn a_constant_index_write_after_a_dynamic_one_does_not_erase_it() {
 fn an_array_literal_wired_to_a_port_reaches_every_element() {
     // An array literal takes its shape from the destination, which for a port
     // connection is the child's port.  Without that it reaches the generic
-    // expression conversion, which has no `ArrayLiteral` arm and panics —
-    // `build` and `check` stay clean, only the native simulator dies.
+    // expression conversion, which cannot shape it and rejects the design.
     let code = r#"
     module Sub (
         a: input  logic<8> [4],
@@ -33554,8 +34462,8 @@ fn a_derived_clock_fires_once_per_step_when_the_master_also_drives_an_inversion(
     "#;
 
     for (label, companion) in [
-        ("clock_negedge", "let cki: '_ clock_negedge = clk;"),
-        ("inverted clock", "let cki: '_ clock = ~clk;"),
+        ("clock_negedge", "let cki: 'm clock_negedge = clk;"),
+        ("inverted clock", "let cki: 'm clock = ~clk;"),
     ] {
         let code = template.replace("COMPANION", companion);
 
@@ -34678,8 +35586,16 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
     // in SILENCE: no diagnostic, and the child ran at its default.
     //
     // The direct instantiation is the control; both must read 31.
+    //
+    // An alias of a generic package can name the package's generic parameter,
+    // so its target is known only with the generic arguments applied.
     let code = r#"
-    module Leaf #(
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
         param V: u32 = 0,
     ) (
         o: output logic<8>,
@@ -34700,14 +35616,27 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assign o = M as 16;
     }
     alias module WideAlias = Wide;
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
     module Top (
         direct: output logic<8> ,
         viaal : output logic<8> ,
+        viapkg: output logic<8> ,
         wdir  : output logic<16>,
         walias: output logic<16>,
     ) {
         inst ud: Leaf      #( V: 31 ) ( o: direct );
         inst ua: LeafAlias #( V: 31 ) ( o: viaal  );
+        inst up: Sub::<LeafPkg::<Leaf>> ( o: viapkg );
         inst uw: Wide      #( M: 16'habc, W: 16 ) ( o: wdir   );
         inst uv: WideAlias #( M: 16'habc, W: 16 ) ( o: walias );
     }
@@ -34722,6 +35651,72 @@ fn a_parameter_override_reaches_a_module_through_an_alias() {
         assert_eq!(sim.get("viaal").unwrap(), Value::new(31, 8, false));
         assert_eq!(sim.get("wdir").unwrap(), Value::new(0xabc, 16, false));
         assert_eq!(sim.get("walias").unwrap(), Value::new(0xabc, 16, false));
+        assert_eq!(sim.get("viapkg").unwrap(), Value::new(31, 8, false));
+    }
+}
+
+#[test]
+fn an_alias_module_resolves_through_a_default_generic_argument() {
+    // `given` is the control: the same package with its argument written out.
+    let code = r#"
+    proto module LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    );
+    module Leaf for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 1;
+    }
+    module Other for LeafProto #(
+        param V: u32 = 0,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = V as 8 + 2;
+    }
+    proto package LeafPkgProto {
+        alias module LEAF: LeafProto;
+    }
+    package LeafPkg::<M: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = M;
+    }
+    package PartialPkg::<M: LeafProto, N: LeafProto = Leaf> for LeafPkgProto {
+        alias module LEAF = N;
+    }
+    module Sub::<PKG: LeafPkgProto> (
+        o: output logic<8>,
+    ) {
+        inst u: PKG::LEAF #( V: 31 ) ( o );
+    }
+    module Top (
+        given    : output logic<8>,
+        defaulted: output logic<8>,
+        partial  : output logic<8>,
+        direct   : output logic<8>,
+    ) {
+        inst ug: Sub::<LeafPkg::<Leaf>>     ( o: given     );
+        inst ud: Sub::<LeafPkg::<>>         ( o: defaulted );
+        inst up: Sub::<PartialPkg::<Other>> ( o: partial   );
+        inst ux: LeafPkg::<>::LEAF #( V: 31 ) ( o: direct  );
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["given", "defaulted", "partial", "direct"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(32, 8, false),
+                "{name}, config={config:?}"
+            );
+        }
     }
 }
 
@@ -35296,18 +36291,22 @@ fn display_string_argument_renders_text() {
 
 #[test]
 fn string_let_and_var_hold_their_text() {
-    // A `string` type's width is a nominal 1 bit, and a `let`/`var` of it was
-    // allocated that: `%s` printed the low bits of the text, and a bare
-    // `$display(a)` printed them in hex. The storage is now as wide as the
-    // longest text assigned, and a shorter text is zero-padded in it.
+    // A `string` `let`/`var` holds its text: `%s` prints it, a bare
+    // `$display(a)` prints it as text, one variable's text copies into
+    // another, including from a `let` into a `var` the testbench writes, and
+    // a concatenation of strings joins their texts.
     let code = r#"
     #[test(Top)]
     module Top {
         let a: string = "hi";
         var b: string;
         var c: string;
+        var d: string;
+        var e: string;
         var x: logic<8>;
         initial {
+            d = a;
+            $write("[%s]", d);
             b = "hello";
             c = b;
             b = "hi";
@@ -35319,6 +36318,14 @@ fn string_let_and_var_hold_their_text() {
             }
             c = if x == 8'hab ? "longer text" : "s";
             $write("[%s]", c);
+            d = {a, "-", c};
+            b = {"ab" repeat 2, d};
+            c = if x == 8'hab ? {a, "!"} : "no";
+            $write("[%s][%s][%s][%s]", d, b, c, {a, d});
+            for _i in 0..3 {
+                e = {e, "+"};
+            }
+            $write("[%s]", e);
         }
     }
     "#;
@@ -35330,7 +36337,263 @@ fn string_let_and_var_hold_their_text() {
         sim.step(&Event::Initial);
         let output = output_buffer::take();
         assert_eq!(
-            output, "[hi][hi][hello][   hi]hi ab hello[eq][longer text]",
+            output,
+            "[hi][hi][hi][hello][   hi]hi ab hello[eq][longer text]\
+             [hi-longer text][ababhi-longer text][hi!][hihi-longer text][+++]",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
+fn sformatf_and_sformat_format_into_a_string() {
+    // `$sformatf` returns the text `$display` would print for its arguments,
+    // and `$sformat` writes it to its first argument. The text is a string
+    // anywhere one goes: stored, printed by `%s`, joined, compared, chosen,
+    // returned from a function and fed back into itself.
+    let code = r#"
+    #[test(Top)]
+    module Top {
+        var a: string;
+        var b: string;
+        var c: string;
+        var x: logic<8>;
+        var y: logic<4>;
+        function label(n: input logic<8>) -> string {
+            return $sformatf("L%0d", n);
+        }
+        initial {
+            x = 8'h2a;
+            y = 4'h5;
+            a = $sformatf("x=%0d y=%b", x, y);
+            $write("[%s]", a);
+            $sformat(b, "%h-%s", x, a);
+            $write("[%s]", b);
+            $write("[%s]", $sformatf("<%s>", "lit"));
+            c = {$sformatf("%0d", y), "/", label(x)};
+            $write("[%s]", c);
+            c = if x == 8'h2a ? $sformatf("%0d%%", x) : "no";
+            $write("[%s][%b]", c, $sformatf("%0d", y) == "5");
+            a = "";
+            for i in 0..3 {
+                a = $sformatf("%s%0d", a, i);
+            }
+            $write("[%s]", a);
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::Initial);
+        let output = output_buffer::take();
+        assert_eq!(
+            output, "[x=42 y=0101][2a-x=42 y=0101][<lit>][5/L42][42%][1][012]",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
+fn string_bits_read_and_write_as_its_bytes() {
+    // A `string` variable stores a handle of its text. Read as bits it is the
+    // bytes of its text, as wide as its longest text, so a select (also at a
+    // runtime position), a concatenation, an assignment to a non-string, a
+    // comparison with a non-string or by order, and `%h`/`%d` give what they
+    // did when the variable held those bytes. Such a statement runs on the
+    // interpreter, so every backend agrees.
+    let code = r#"
+    #[test(Top)]
+    module Top {
+        var s: string;
+        var t: string;
+        var x: logic<16>;
+        var b: logic;
+        let c: string = if x == 16'h4445 ? "yes" : "no";
+        let cb: logic<8> = c[7:0];
+        var u: string;
+        var i: u32;
+        initial {
+            u = "ABCD";
+            i = 8;
+            $display("%b %h %h", u[i], u[i+:8], u[i + 3-:4]);
+            s = "AB";
+            x = s;
+            $display("%h %h %h %h %h", x, s, s[7:0], {s, 8'h43}, {s, "C"});
+            b = s == 16'h4142;
+            $display("%b", b);
+            b = s <: "AC";
+            $display("%b", b);
+            s = "DE";
+            $display("[%s] %d", s, s);
+            case s {
+                "DE"   : $display("de");
+                default: $display("other");
+            }
+            t = s;
+            $display("[%s] %b %b", t, t == s, t != "DE");
+            x = 16'h4445;
+            $display("[%s] %h", c, cb);
+            $display(c);
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::Initial);
+        let output = output_buffer::take();
+        assert_eq!(
+            output,
+            "1 43 3\n4142 4142 42 414243 414243\n1\n1\n[DE] 17477\nde\n[DE] 1 0\n[no] 6f\nno\n",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
+fn string_input_array_port_from_literals_and_constants() {
+    let code = r#"
+    package Words {
+        const ITEMS: string [2] = '{"longer text", ""};
+    }
+    module Sub (a: input string [2], b: input string [2]) {
+        initial {
+            $display("[%s][%s][%s][%s]", a[0], a[1], b[0], b[1]);
+        }
+    }
+    #[test(Top)]
+    module Top {
+        inst u: Sub (a: '{"ab", default: "cd"}, b: Words::ITEMS);
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze(code, &config);
+        let result = run_native_testbench(ir, None, "Top".to_string()).unwrap();
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(output, "[ab][cd][longer text][]\n", "config={config:?}");
+    }
+}
+
+#[test]
+fn string_array_into_numeric_input_port() {
+    let code = r#"
+    module Sub (a: input logic<64> [2]) {
+        initial { $display("[%h][%h]", a[0], a[1]); }
+    }
+    #[test(Top)]
+    module Top {
+        let a: string [2] = '{"ab", "cd"};
+        inst u: Sub (a: a);
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze(code, &config);
+        let result = run_native_testbench(ir, None, "Top".to_string()).unwrap();
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(
+            output, "[0000000000006162][0000000000006364]\n",
+            "config={config:?}"
+        );
+    }
+}
+
+#[test]
+fn string_input_array_port_from_runtime_slice() {
+    let code = r#"
+    module Sub (a: input string [2], pair: output logic<3>) {
+        assign pair = {a[0] == "ab", a[1] == "cd", a[1] == ""};
+    }
+    module Top (index: input u32, pair: output logic<3>) {
+        let words: string [3] = '{"start", "ab", "cd"};
+        inst u: Sub (a: words[index+:2], pair: pair);
+    }
+    "#;
+
+    for config in Config::all() {
+        let mut sim = Simulator::new(analyze(code, &config), None);
+        for (index, pair) in [(1, 0b110), (2, 0b001), (3, 0b001)] {
+            sim.set("index", Value::new(index, 32, false));
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            assert_eq!(
+                sim.get("pair").unwrap(),
+                Value::new(pair, 3, false),
+                "config={config:?}, index={index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn string_crosses_ports_functions_and_hierarchy() {
+    // A `string` stores a fixed-width handle, so its text moves through an
+    // input or output port, a function's argument and return value, and a
+    // hierarchical read or write, where storage sized by the text could not
+    // follow it, as does a text formatted by `$sformatf` in an `assign`. A
+    // non-string connected to a `string` output reads it as the bytes of its
+    // text, as wide as the longest text the other side sets.
+    let code = r#"
+    function greet (name: input string, out: output string) -> string {
+        out = name;
+        return if name == "bob" ? "hi bob" : "hello";
+    }
+    function name_bits (out: output string) {
+        out = "AB";
+    }
+    module Word (o: output string) {
+        assign o = "CD";
+    }
+    module Fmt (i: input logic<8>, o: output string) {
+        assign o = $sformatf("v%0d", i);
+    }
+    module Sub (i: input string, o: output string) {
+        #[allow(initial_assign)]
+        var m: string;
+        assign o = if i == "ping" ? "pong" : "?";
+        initial {
+            m = "inner";
+        }
+    }
+    #[test(Top)]
+    module Top {
+        var r: string;
+        var g: string;
+        var n: string;
+        var w: logic<16>;
+        var b: logic<16>;
+        var q: string;
+        inst u: Sub (i: "ping", o: r);
+        inst v: Word (o: w);
+        inst f: Fmt (i: 8'd7, o: q);
+        initial {
+            g = greet("bob", n);
+            name_bits(b);
+            $display("[%s][%s][%s][%s] %h %h", r, g, n, u.m, w, b);
+            $display("[%s]", {r, "/", n, "/", u.m, "/", q});
+            u.m = "changed";
+            $display("[%s][%b]", u.m, u.i == "ping");
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        output_buffer::enable();
+        let ir = analyze_top(code, &config, "Top").unwrap();
+        let result = run_native_testbench(ir, None, "Top".to_string()).unwrap();
+        let output = output_buffer::take();
+        assert_eq!(result, TestResult::Pass, "config={config:?}");
+        assert_eq!(
+            output, "[pong][hi bob][bob][inner] 4344 4142\n[pong/bob/inner/v7]\n[changed][1]\n",
             "config={config:?}"
         );
     }
@@ -35338,7 +36601,7 @@ fn string_let_and_var_hold_their_text() {
 
 #[test]
 fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
-    use crate::ir::module::ReadOffsets;
+    use crate::ir::module::AccessOffsets;
     use crate::ir::{
         ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
         ProtoStatement, VarOffset,
@@ -35390,7 +36653,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         })
     };
     // `a[k] = v` over 24 elements of 4 bytes each, based at 100.
-    let writer = ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
+    let writer = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
         dst_base: VarOffset::Comb(100),
         dst_stride: 4,
         dst_num_elements: 24,
@@ -35402,7 +36665,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         expr: value(7),
         dst_ff_current_base_offset: 0,
         comb_direct: false,
-    });
+    }));
 
     // Readers of element 0 (the base), element 5, element 23 (the last) and
     // of an offset that is INSIDE the span but not on its stride.
@@ -35413,7 +36676,7 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
         reader(122, 908),
         reader(192, 912),
     ];
-    let reads = ReadOffsets::collect(&stmts);
+    let reads = AccessOffsets::collect(&stmts);
     let mut interior = vec![];
     reads.interior_writes(&stmts[0], &mut interior);
 
@@ -35427,6 +36690,204 @@ fn a_runtime_indexed_write_reports_the_read_elements_between_its_endpoints() {
     let mut outs = vec![];
     stmts[0].gather_variable_offsets(&mut ins, &mut outs);
     assert_eq!(outs, vec![VarOffset::Comb(100), VarOffset::Comb(192)]);
+}
+
+#[test]
+fn a_wide_left_shift_drops_the_bits_it_moves_past_its_width() {
+    // Computed in a 128-bit word, `x << 96` at 100 bits keeps the bits it moves
+    // past bit 99 unless masked, and a comparison reads all 128.
+    let code = r#"
+module Top (
+    a: input logic<63>,
+    b: input logic<100>,
+    o: output logic,
+) {
+    assign o = ({37'h0, a} << 96) <: b;
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("a", Value::new(0x11, 63, false));
+        sim.set("b", Value::from_u128(1 << 97, 0, 100, false));
+        assert_eq!(sim.get("o").unwrap(), Value::new(1, 1, false), "{config:?}");
+    }
+}
+
+#[test]
+fn a_false_cycle_left_to_the_positional_metric_settles_in_one_pass() {
+    // 4-state does not rename the loops' self-reassignments, so the two
+    // blocks form a cycle over `v` at whole-variable grain. The
+    // statement-level sort orders them but cannot prove the pass count, so it
+    // is left to the positional metric, which finds no backward edge.
+    let code = r#"
+module Top (
+    i: input logic<6>,
+    o: output logic<13>,
+    p: output logic,
+) {
+    var v: logic<13>;
+    always_comb {
+        v[12:6] = 0;
+        for k in 0..3 {
+            v[12:6] = v[12:6] ^ ({1'h0, v[5:0]} >> k);
+        }
+        o = v;
+    }
+    always_comb {
+        v[5:0] = i;
+        for k in 0..3 {
+            v[5:0] = v[5:0] ^ k;
+        }
+        p = v[7];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for i in [0u64, 0x15, 0x3f] {
+            sim.set("i", Value::new(i, 6, false));
+            let lo = i ^ 3;
+            let hi = lo ^ (lo >> 1) ^ (lo >> 2);
+            let v = (hi << 6) | lo;
+            assert_eq!(
+                sim.get("o").unwrap(),
+                Value::new(v, 13, false),
+                "{config:?}"
+            );
+            assert_eq!(
+                sim.get("p").unwrap(),
+                Value::new((v >> 7) & 1, 1, false),
+                "{config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_pass_count_sees_the_middle_elements_of_runtime_indexed_accesses() {
+    use crate::ir::module::compute_required_passes;
+    use crate::ir::{
+        ExpressionContext, ProtoAssignDynamicStatement, ProtoAssignStatement, ProtoExpression,
+        ProtoStatement, VarOffset,
+    };
+
+    // The pass count checks an order the sort may not have fully linearized,
+    // so it has to see the same middle-element edges the sort binds.
+    let context = ExpressionContext {
+        width: 8,
+        signed: false,
+    };
+    let assign = |dst: isize, expr: ProtoExpression| {
+        ProtoStatement::Assign(ProtoAssignStatement {
+            dst: VarOffset::Comb(dst),
+            dst_width: 8,
+            select: None,
+            dynamic_select: None,
+            rhs_select: None,
+            expr,
+            dst_ff_current_offset: 0,
+            comb_direct: false,
+            token: Default::default(),
+        })
+    };
+    let index = ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(800),
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        var_full_width: 8,
+        expr_context: context,
+    };
+    // `o = a[i]` over 24 elements of 4 bytes each, based at 100, then
+    // `a[5] = 7`: the read sits before its writer.
+    let read = ProtoExpression::DynamicVariable {
+        base_offset: VarOffset::Comb(100),
+        stride: 4,
+        element_native_bytes: 4,
+        index_expr: Box::new(index.clone()),
+        num_elements: 24,
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        expr_context: context,
+    };
+    let seven = ProtoExpression::Value {
+        value: Value::new(7, 8, false),
+        width: 8,
+        expr_context: context,
+    };
+    let sorted = vec![assign(900, read), assign(120, seven.clone())];
+    assert!(compute_required_passes("test", &sorted) > 1);
+
+    // And the mirror: `o = a[5]`, then `a[i] = 7`.
+    let element = ProtoExpression::Variable {
+        var_offset: VarOffset::Comb(120),
+        select: None,
+        dynamic_select: None,
+        width: 8,
+        var_full_width: 8,
+        expr_context: context,
+    };
+    let write = ProtoStatement::AssignDynamic(Box::new(ProtoAssignDynamicStatement {
+        dst_base: VarOffset::Comb(100),
+        dst_stride: 4,
+        dst_num_elements: 24,
+        dst_index_expr: index,
+        dst_width: 8,
+        select: None,
+        dynamic_select: None,
+        rhs_select: None,
+        expr: seven,
+        dst_ff_current_base_offset: 0,
+        comb_direct: false,
+    }));
+    let sorted = vec![assign(900, element), write];
+    assert!(compute_required_passes("test", &sorted) > 1);
+}
+
+#[test]
+fn a_runtime_indexed_read_settles_after_a_constant_write_of_a_middle_element() {
+    // The read `a[i]` is reported as its first and last element only, so the
+    // write of `a[1]` has to be bound to it separately. The self-reassignment
+    // splits the first block into statements, which leaves that write free to
+    // be scheduled after the read.
+    let code = r#"
+module Top (
+    i: input logic<2>,
+    x: input logic<3>,
+    y: input logic<3>,
+    o: output logic<3>,
+) {
+    var a: logic<3> [4];
+    always_comb {
+        a[1] = a[2] & x;
+        a[1] = a[1] | y;
+        a[0] = x;
+    }
+    always_comb {
+        a[2] = x + 1;
+        a[3] = y;
+        o = a[i];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for (x, y) in [(5u64, 2u64), (1, 4), (6, 0)] {
+            sim.set("i", Value::new(1, 2, false));
+            sim.set("x", Value::new(x, 3, false));
+            sim.set("y", Value::new(y, 3, false));
+            let want = ((x + 1) & 7 & x) | y;
+            assert_eq!(
+                sim.get("o").unwrap(),
+                Value::new(want, 3, false),
+                "{config:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -35607,6 +37068,43 @@ fn string_array_const_element_keeps_its_text() {
         assert_eq!(sim.get("o_pkg2").unwrap(), Value::new(1, 1, false));
         assert_eq!(sim.get("o_fn").unwrap(), Value::new(1, 1, false));
         assert_eq!(sim.get("o_local").unwrap(), Value::new(1, 1, false));
+    }
+}
+
+#[test]
+fn display_runtime_function_string_return_keeps_its_text() {
+    // The literal call is constant-folded, but the variable-argument call reads
+    // the function's runtime return slot and must preserve the whole string.
+    let code = r#"
+    module Top {
+        function ts(a: input bit) -> string {
+            case a {
+                0: return "huhu";
+                default: return "haha";
+            }
+        }
+
+        #[allow(initial_assign)]
+        var v1: bit;
+
+        initial {
+            $display("%s", ts(0));
+            v1 = 0;
+            $display("%s", ts(v1));
+            v1 = 1;
+            $display("%s", ts(v1));
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        output_buffer::enable();
+        sim.step(&Event::Initial);
+        let output = output_buffer::take();
+
+        assert_eq!(output, "huhu\nhuhu\nhaha\n", "config={config:?}");
     }
 }
 
@@ -37374,6 +38872,274 @@ fn dataflow_event_config() -> Config {
 }
 
 #[test]
+fn aot_c_events_compiled_as_one_batch_run_from_their_slots() {
+    // The clock and reset events compile as one module, each from its own
+    // slot, and a rebuild loads them from the index by slot.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    // Constants no earlier run compiled, so the batch is built here.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let (k, j) = (nanos & 0xffff, (nanos >> 16) & 0xffff);
+    let code = format!(
+        r#"
+    module Top (
+        clk: input clock, rst: input reset,
+        oa: output logic<16>, ob: output logic<16>,
+    ) {{
+        var a: logic<16>;
+        var b: logic<16>;
+        always_ff (clk, rst) {{ if_reset {{ a = 16'd{k}; }} else {{ a = a + 16'd{k}; }} }}
+        always_ff (clk, rst) {{ if_reset {{ b = 16'd{j}; }} else {{ b = b ^ (a + 16'd3); }} }}
+        assign oa = a;
+        assign ob = b;
+    }}
+    "#
+    );
+    let run = |ir: Ir| -> Vec<(Option<Value>, Option<Value>)> {
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        (0..8)
+            .map(|_| {
+                sim.step(&clk);
+                (sim.get("oa"), sim.get("ob"))
+            })
+            .collect()
+    };
+    let reference = run(analyze(&code, &Config::default()));
+    crate::backend::aot_c::emit::set_test_aot_index(true);
+    for build in 0..2 {
+        crate::backend::aot_c::emit::take_event_sources();
+        crate::backend::aot_c::emit::take_event_batches();
+        let ir = analyze(&code, &dataflow_event_config());
+        let emitted = crate::backend::aot_c::emit::take_event_sources().len();
+        let batches = crate::backend::aot_c::emit::take_event_batches();
+        assert!(ir.whole_events.len() >= 2, "build {build}");
+        assert!(
+            ir.whole_events.values().all(|w| w.ready()),
+            "build {build}: every event must run compiled"
+        );
+        if build == 0 {
+            assert!(emitted >= 2, "the first build must emit the events");
+            assert_eq!(batches, 1, "the events must compile as one batch");
+        } else {
+            assert_eq!(emitted, 0, "the rebuild must load every event by its slot");
+        }
+        assert_eq!(run(ir), reference, "build {build}");
+    }
+    crate::backend::aot_c::emit::set_test_aot_index(false);
+}
+
+#[test]
+fn aot_c_event_stores_at_a_runtime_bit_position() {
+    // Event-local arrays written at a runtime index and bit position, which
+    // the shape-specific stores decline, take the generic windowed store and
+    // agree with the interpreter.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    let code = r#"
+    module Top (
+        clk: input clock, rst: input reset,
+        idx: input logic<2>, pos: input logic<5>, wpos: input logic<7>, v: input logic<8>,
+        o: output logic<32>, w: output logic<128>,
+    ) {
+        function patch (
+            x  : input logic<32>,
+            i  : input logic<2> ,
+            p  : input logic<5> ,
+            val: input logic<4> ,
+        ) -> logic<32> {
+            var tt: logic<32> [4];
+            tt[0] = x;
+            tt[1] = ~x;
+            tt[2] = x ^ 32'h5a5a5a5a;
+            tt[3] = 0;
+            tt[i][p +: 4] = val;
+            return tt[i];
+        }
+        function widen (
+            x  : input logic<128>,
+            p  : input logic<7>  ,
+            val: input logic<8>  ,
+        ) -> logic<128> {
+            var uu: logic<128>;
+            uu = x;
+            uu[p +: 32] = {val, val, val, val};
+            return uu;
+        }
+        var r: logic<32>;
+        var s: logic<128>;
+        always_ff (clk, rst) {
+            if_reset { r = 0; s = 0; }
+            else {
+                r = patch(r, idx, pos, v[3:0]);
+                s = widen(s, wpos, v);
+            }
+        }
+        assign o = r;
+        assign w = s;
+    }
+    "#;
+    let aot = analyze(code, &dataflow_event_config());
+    assert!(
+        aot.event_statements
+            .keys()
+            .all(|e| aot.whole_events.contains_key(e)),
+        "every event must compile whole"
+    );
+    let mut sims = [
+        Simulator::new(analyze(code, &Config::default()), None),
+        Simulator::new(aot, None),
+    ];
+    for sim in &mut sims {
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+    }
+    let mut rng = crate::tests::Rng(7);
+    for cycle in 0..64 {
+        let inputs = [
+            ("idx", rng.next() & 3, 2),
+            ("pos", rng.next() & 31, 5),
+            ("wpos", rng.next() & 127, 7),
+            ("v", rng.next() & 255, 8),
+        ];
+        let mut outs = Vec::new();
+        for sim in &mut sims {
+            for &(name, x, width) in &inputs {
+                sim.set(name, Value::new(x, width, false));
+            }
+            let clk = sim.get_clock("clk").unwrap();
+            sim.step(&clk);
+            outs.push((sim.get("o"), sim.get("w")));
+        }
+        assert_eq!(outs[0], outs[1], "cycle {cycle} inputs {inputs:?}");
+    }
+}
+
+#[test]
+fn aot_c_event_finish_stops_on_the_interpreters_cycle() {
+    // An event's `$finish` keeps the event on AOT-C and requests the stop on
+    // the same cycle as the interpreter.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    let code = r#"
+    module Top (clk: input clock, rst: input reset, o: output logic<8>) {
+        var r: logic<8>;
+        always_ff (clk, rst) {
+            if_reset { r = 0; } else {
+                r = r + 1;
+                if r == 5 { $finish(); }
+            }
+        }
+        assign o = r;
+    }
+    "#;
+    let aot = analyze(code, &dataflow_event_config());
+    assert!(
+        aot.event_statements
+            .keys()
+            .all(|e| aot.whole_events.contains_key(e)),
+        "every event must compile whole"
+    );
+    let mut sims = [
+        Simulator::new(analyze(code, &Config::default()), None),
+        Simulator::new(aot, None),
+    ];
+    for sim in &mut sims {
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+    }
+    for cycle in 0..8 {
+        let stops: Vec<bool> = sims
+            .iter_mut()
+            .map(|sim| {
+                let clk = sim.get_clock("clk").unwrap();
+                sim.step(&clk);
+                sim.status.stop_requested()
+            })
+            .collect();
+        assert_eq!(stops[0], stops[1], "cycle {cycle}");
+        assert_eq!(stops[0], cycle >= 5, "cycle {cycle}");
+    }
+}
+
+#[test]
+fn aot_c_event_reads_a_byte_of_a_wide_element_at_runtime_indices() {
+    // A 128-bit element picked by one runtime index and a byte of it by
+    // another, read and written, stays on AOT-C and agrees with the
+    // interpreter.
+    if !crate::tests::aot_c_loads() {
+        return;
+    }
+    let code = r#"
+    module Top (
+        clk: input clock, rst: input reset,
+        i: input logic<3>, j: input logic<4>, k: input logic<3>, l: input logic<4>, v: input logic<8>,
+        o: output logic<8>,
+    ) {
+        var m: logic<16, 8> [8];
+        var r: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                for n in 0..8 { m[n] = 0; }
+                r = 0;
+            } else {
+                m[i][j] = v ^ m[k][l];
+                r = m[k][l];
+            }
+        }
+        assign o = r;
+    }
+    "#;
+    let aot = analyze(code, &dataflow_event_config());
+    assert!(
+        aot.event_statements
+            .keys()
+            .filter(|e| matches!(e, crate::ir::Event::Clock(..)))
+            .all(|e| aot.whole_events.contains_key(e)),
+        "the clock event must compile whole"
+    );
+    let mut sims = [
+        Simulator::new(analyze(code, &Config::default()), None),
+        Simulator::new(aot, None),
+    ];
+    for sim in &mut sims {
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+    }
+    let mut rng = crate::tests::Rng(11);
+    for cycle in 0..256 {
+        let inputs = [
+            ("i", rng.next() & 7, 3),
+            ("j", rng.next() & 15, 4),
+            ("k", rng.next() & 7, 3),
+            ("l", rng.next() & 15, 4),
+            ("v", rng.next() & 255, 8),
+        ];
+        let mut outs = Vec::new();
+        for sim in &mut sims {
+            for &(name, x, width) in &inputs {
+                sim.set(name, Value::new(x, width, false));
+            }
+            let clk = sim.get_clock("clk").unwrap();
+            sim.step(&clk);
+            outs.push(sim.get("o"));
+        }
+        assert_eq!(outs[0], outs[1], "cycle {cycle} inputs {inputs:?}");
+    }
+}
+
+#[test]
 fn aot_c_event_reuses_the_compile_of_equal_inputs() {
     // An event whose inputs a previous build compiled loads that `.so` without
     // emitting its source again, and simulates the same.
@@ -37603,7 +39369,9 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         return;
     }
     // A fresh constant keeps the `.so` out of the cache, so the compile is
-    // really asynchronous and the Cranelift cells really run first.
+    // really asynchronous; holding it until the first settle has run makes
+    // the Cranelift cells run first.
+    let hold = crate::backend::aot_c::emit::CompileBatch::begin();
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -37638,7 +39406,10 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
     };
     let ir = analyze(&code, &config);
     let df = ir.dataflow.clone().expect("a dataflow settle");
-    assert!(df.jit.is_some(), "the Cranelift cells must be built");
+    assert!(
+        df.root_set().unwrap().jit.is_some(),
+        "the Cranelift cells must be built"
+    );
     let mut sim = Simulator::new(ir, None);
     let v = |x: u64| Value::new(x, 8, false);
     for z in ["z1", "z2", "z3", "z4"] {
@@ -37646,10 +39417,14 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
     }
     sim.set("a", v(0x35));
     assert_eq!(sim.get("o").unwrap(), v(0x05));
-    let on_jit = !sim.ir.dataflow_on_aot.get();
+    assert!(
+        !sim.ir.dataflow_on_aot.get(),
+        "the first settle ran on the .so"
+    );
+    drop(hold);
 
     let t = std::time::Instant::now();
-    while df.cell.get().is_none() {
+    while df.root_set().unwrap().cell.get().is_none() {
         assert!(t.elapsed().as_secs() < 120, "the .so never landed");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -37660,10 +39435,6 @@ fn dataflow_switch_from_jit_cells_to_the_so_reruns_every_cell() {
         "o kept x's value from the JIT cells"
     );
     assert!(sim.ir.dataflow_on_aot.get());
-    assert!(
-        on_jit,
-        "the .so landed before the first settle; nothing was handed over"
-    );
 }
 
 #[test]
@@ -38876,8 +40647,8 @@ fn a_clock_event_and_a_reset_event_in_one_commit_keep_their_write_order() {
         j:    input 'd logic<3>,
         a:    input 'd logic<70>,
         b:    input 'd logic<30>,
-        q:    output logic<100>,
-        y:    output logic<100>,
+        q:    output 'd logic<100>,
+        y:    output 'd logic<100>,
     ) {
         var x: 'd logic<100>;
         var m: 'd logic<8> [4];
@@ -39104,6 +40875,60 @@ fn ifdef_package_items_follow_defines() {
                     sim.get(name).unwrap(),
                     Value::new(exp, 8, false),
                     "{name} defines={defines:?} config={config:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn define_value_read_by_define_namespace() {
+    let code = r#"
+    module Sub #(
+        param P: u32 = 1,
+    ) (
+        o: output logic<8>,
+    ) {
+        assign o = P;
+    }
+    module GenericSub::<N: u32> (
+        o: output logic<8>,
+    ) {
+        assign o = N;
+    }
+    module Top (
+        a: output logic<8>,
+        b: output logic<8>,
+        c: output logic<8>,
+        d: output logic<8>,
+    ) {
+        const W: u32 = $define::WIDTH;
+        var x: logic<$define::WIDTH>;
+        assign x = '1;
+        assign a = W;
+        #[ifdef(WIDTH)]
+        assign b = x;
+        inst u_param: Sub #(
+            P: $define::WIDTH,
+        ) (
+            o: c,
+        );
+        inst u_generic: GenericSub::<$define::WIDTH> (
+            o: d,
+        );
+    }
+    "#;
+
+    for (define, exp) in [("WIDTH=4", [4, 15, 4, 4]), ("WIDTH=8'h05", [5, 31, 5, 5])] {
+        for config in Config::all() {
+            let ir = analyze_with_defines(code, &config, &[define]);
+            let mut sim = Simulator::new(ir, None);
+            sim.step(&Event::clock(VarId::SYNTHETIC));
+            for (name, exp) in ["a", "b", "c", "d"].iter().zip(exp) {
+                assert_eq!(
+                    sim.get(name).unwrap(),
+                    Value::new(exp, 8, false),
+                    "{name} define={define} config={config:?}"
                 );
             }
         }
@@ -39423,6 +41248,1091 @@ fn wide_shift_left_of_signed_narrow_operand_is_aot_native() {
             };
             assert_eq!(sim.get("o").unwrap(), expect(a as i128), "a={a} n={n}");
             assert_eq!(sim.get("p").unwrap(), expect(1), "n={n}");
+        }
+    }
+}
+
+#[test]
+fn imported_alias_package_with_gen_const_argument() {
+    let pkg = r#"
+    proto package ProtoP {
+        const IS_CSR: bit;
+        const W     : u32;
+    }
+
+    package ImplPkg::<ID: u32> for ProtoP {
+        const IS_CSR: bit = 1;
+        const W     : u32 = ID;
+    }
+
+    package UtilsPkg::<PKG: ProtoP> {
+        function is_bc (x: input logic<PKG::W>) -> logic {
+            return PKG::IS_CSR && x == 3;
+        }
+    }
+
+    interface BusIf::<PKG: ProtoP> {
+        var cmd: logic<PKG::W>;
+
+        function is_bc () -> logic {
+            return UtilsPkg::<PKG>::is_bc(cmd);
+        }
+    }
+
+    package CPkg {
+        gen ID: u32 = 4;
+        alias package BUS = ImplPkg::<ID>;
+    }
+    "#;
+    let top = r#"
+    import CPkg::BUS;
+
+    module Top (
+        o: output logic,
+    ) {
+        inst b: BusIf::<BUS>;
+        always_comb {
+            b.cmd = 3;
+            o     = b.is_bc();
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[pkg, top], &config, "Top", &["prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(sim.get("o").unwrap(), Value::new(1, 1, false), "{config:?}");
+    }
+}
+
+// https://github.com/veryl-lang/veryl/issues/3885
+#[test]
+fn generic_function_forwards_type_of_another_project() {
+    let lib = r#"
+    pub function inner::<N: p32, T: type> (
+        sel : input logic<N>,
+        data: input T    <N>,
+    ) -> T {
+        var result: T;
+        result = 0 as T;
+        for i in 0..N {
+            if sel[i] {
+                result = data[i];
+            }
+        }
+        return result;
+    }
+
+    pub function outer::<N: p32, T: type> (
+        sel : input logic<N>,
+        data: input T    <N>,
+    ) -> T {
+        return inner::<N, T>(sel, data);
+    }
+    "#;
+    let top = r#"
+    package repro_pkg {
+        type data_t = logic<8>;
+    }
+
+    module Top (
+        sel : input  logic<4>            ,
+        data: input  repro_pkg::data_t<4>,
+        o   : output repro_pkg::data_t   ,
+        p   : output repro_pkg::data_t   ,
+    ) {
+        import repro_pkg::data_t;
+        assign o = lib::outer::<4, repro_pkg::data_t>(sel, data);
+        assign p = lib::outer::<4, data_t>(sel, data);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("sel", Value::new(0b0100, 4, false));
+        sim.set("data", Value::new(0x44332211, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["o", "p"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0x33, 8, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_forwards_member_of_generic_package() {
+    let code = r#"
+    function inner_value::<W: u32> (x: input logic<32>) -> logic<32> {
+        var t: logic<W>;
+        t = x as W;
+        return t + W;
+    }
+    function outer_value::<W: u32> (x: input logic<32>) -> logic<32> {
+        return inner_value::<W>(x);
+    }
+    function inner_type::<T: type> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + $bits(T);
+    }
+    function outer_type::<T: type> (x: input logic<32>) -> logic<32> {
+        return inner_type::<T>(x);
+    }
+
+    package Pkg::<N: u32> {
+        const W: u32  = N;
+        type  T       = logic<N>;
+        function by_value (x: input logic<32>) -> logic<32> {
+            return outer_value::<W>(x);
+        }
+        function by_type (x: input logic<32>) -> logic<32> {
+            return outer_type::<T>(x);
+        }
+    }
+
+    module Top (
+        i : input  logic<32>,
+        v4: output logic<32>,
+        v8: output logic<32>,
+        t4: output logic<32>,
+        t8: output logic<32>,
+    ) {
+        assign v4 = Pkg::<4>::by_value(i);
+        assign v8 = Pkg::<8>::by_value(i);
+        assign t4 = Pkg::<4>::by_type(i);
+        assign t8 = Pkg::<8>::by_type(i);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("v4", 19), ("v8", 263), ("t4", 19), ("t8", 263)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_arguments_of_same_named_packages() {
+    let lib = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub function inner::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + W;
+    }
+    pub function plain (x: input logic<32>) -> logic<32> {
+        return inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+    }
+    "#;
+    let top = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+        type data_t = logic<4>;
+    }
+    module Top (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+    ) {
+        assign a = lib::inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+        assign b = lib::plain(x);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("a", 19), ("b", 263)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_function_relayed_in_another_project() {
+    let lib = r#"
+    pub package cfg_pkg {
+        const W: u32 = 8;
+        type data_t = logic<8>;
+    }
+    pub function inner::<W: u32, T: type = cfg_pkg::data_t> (x: input logic<32>) -> logic<32> {
+        var t: T;
+        t = x as T;
+        return t + W;
+    }
+    pub function relay::<W: u32 = cfg_pkg::W> (x: input logic<32>) -> logic<32> {
+        return inner::<W>(x);
+    }
+    pub package FuncPkg {
+        function func (x: input logic<32>) -> logic<32> {
+            return relay::<cfg_pkg::W>(x);
+        }
+    }
+    pub module Sub (
+        x: input  logic<32>,
+        y: output logic<32>,
+    ) {
+        assign y = relay::<cfg_pkg::W>(x);
+    }
+    "#;
+    let top = r#"
+    package cfg_pkg {
+        const W: u32 = 4;
+    }
+    module Top (
+        x: input  logic<32>,
+        a: output logic<32>,
+        b: output logic<32>,
+        c: output logic<32>,
+        d: output logic<32>,
+    ) {
+        assign a = lib::FuncPkg::func(x);
+        inst u: lib::Sub (x, y: b);
+        assign c = lib::relay::<>(x);
+        assign d = lib::relay::<cfg_pkg::W>(x);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze_multi_file_prj(&[lib, top], &config, "Top", &["lib", "prj"]).unwrap();
+        let mut sim = Simulator::new(ir, None);
+        sim.set("x", Value::new(0xffff, 32, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for (name, expected) in [("a", 263), ("b", 263), ("c", 263), ("d", 259)] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 32, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn isunknown() {
+    let code = r#"
+    module Top (
+        i_a   : input  logic<4>,
+        i_b   : input  logic<3>,
+        o_var : output logic,
+        o_part: output logic,
+        o_bit : output logic,
+        o_lit : output logic,
+    ) {
+        assign o_var  = $isunknown(i_a);
+        assign o_part = $isunknown({i_b, 1'bx});
+        assign o_bit  = $isunknown(i_a[2]);
+        assign o_lit  = $isunknown(4'b01x0);
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i_a", Value::new_x(4, false));
+        sim.set("i_b", Value::new(0b101, 3, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        let expected = config.use_4state as u64;
+        for name in ["o_var", "o_part", "o_bit", "o_lit"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(expected, 1, false),
+                "{name} {config:?}"
+            );
+        }
+
+        sim.set("i_a", Value::new(0b1001, 4, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        for name in ["o_var", "o_bit"] {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(0, 1, false),
+                "{name} {config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_block_on_a_false_cycle_keeps_other_blocks_atomic() {
+    // The first block writes `ra` and reads `rd`, which `Rf` reads back
+    // combinationally from `ra`: a cycle only as whole blocks.  Its loop
+    // rewrites `k`, so the block cannot be split without sequential
+    // semantics.  The second block's `t` is written and read under the same
+    // selector in each iteration, which is one pass only while the block
+    // stays atomic.  Splitting every block to cut the first one's cycle used
+    // to cost the second one its pass proof.
+    let code = r#"
+    module Rf (
+        clk : input  clock       ,
+        rst : input  reset       ,
+        i_wa: input  logic<2>    ,
+        i_wd: input  logic<8>    ,
+        i_ra: input  logic<2> [2],
+        o_rd: output logic<8> [2],
+    ) {
+        var mem: logic<8> [4];
+        always_ff {
+            if_reset {
+                mem = '{default: 0};
+            } else {
+                mem[i_wa] = i_wd;
+            }
+        }
+        for r in 0..2 :g {
+            assign o_rd[r] = mem[i_ra[r]];
+        }
+    }
+    module Top (
+        clk: input  clock   ,
+        rst: input  reset   ,
+        wa : input  logic<2>,
+        wd : input  logic<8>,
+        s0 : input  logic<3>,
+        s1 : input  logic<3>,
+        c0 : input  logic<2>,
+        c1 : input  logic<2>,
+        x0 : input  logic<8>,
+        x1 : input  logic<8>,
+        o0 : output logic<8>,
+        o1 : output logic<8>,
+        p0 : output logic<8>,
+        p1 : output logic<8>,
+    ) {
+        var sel: logic<3> [2];
+        var c  : logic<2> [2];
+        var x  : logic<8> [2];
+        var o  : logic<8> [2];
+        var p  : logic<8> [2];
+        var ra : logic<2> [2];
+        var rd : logic<8> [2];
+        assign sel = '{s0, s1};
+        assign c   = '{c0, c1};
+        assign x   = '{x0, x1};
+        assign o0  = o[0];
+        assign o1  = o[1];
+        assign p0  = p[0];
+        assign p1  = p[1];
+
+        always_comb {
+            for l in 0..2 {
+                var k: logic<3>;
+                k     = sel[l];
+                ra[l] = k[1:0];
+                o[l]  = if k[2] ? rd[l] : 8'd0;
+            }
+        }
+        inst u: Rf (
+            clk       ,
+            rst       ,
+            i_wa: wa  ,
+            i_wd: wd  ,
+            i_ra: ra  ,
+            o_rd: rd  ,
+        );
+        always_comb {
+            for l in 0..2 {
+                var t: logic<8>;
+                case c[l] {
+                    2'd3   : t = x[l];
+                    default: {}
+                }
+                case c[l] {
+                    2'd3   : p[l] = t;
+                    2'd2   : p[l] = 8'h01;
+                    default: p[l] = 8'h00;
+                }
+            }
+        }
+    }
+    "#;
+
+    for config in Config::all() {
+        let ir = match analyze_top(code, &config, "Top") {
+            Ok(ir) => ir,
+            Err(e) => panic!("config={config:?}: {e:?}"),
+        };
+        assert_eq!(ir.required_comb_passes, 1, "config={config:?}");
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        let rst = sim.get_reset("rst").unwrap();
+        sim.step_reset(&clk, &rst);
+        sim.set("wa", Value::new(1, 2, false));
+        sim.set("wd", Value::new(0x5a, 8, false));
+        sim.step(&clk);
+        sim.set("s0", Value::new(0b101, 3, false));
+        sim.set("s1", Value::new(0b100, 3, false));
+        sim.set("c0", Value::new(3, 2, false));
+        sim.set("c1", Value::new(2, 2, false));
+        sim.set("x0", Value::new(0x22, 8, false));
+        sim.set("x1", Value::new(0x11, 8, false));
+        sim.step(&clk);
+        let expect = [("o0", 0x5a), ("o1", 0x00), ("p0", 0x22), ("p1", 0x01)];
+        for (name, value) in expect {
+            assert_eq!(
+                sim.get(name).unwrap(),
+                Value::new(value, 8, false),
+                "{name} config={config:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn testbench_attribute_child_owns_tb_clock() {
+    let code = r#"
+    #[testbench]
+    module m1 (
+        o_cnt: output logic<8>,
+    ) {
+        inst clk: $tb::clock_gen;
+        inst rst: $tb::reset_gen (clk);
+        var cnt: logic<8>;
+        always_ff (clk, rst) {
+            if_reset {
+                cnt = 0;
+            } else {
+                cnt += 1;
+            }
+        }
+        assign o_cnt = cnt;
+        initial {
+            rst.assert(clk);
+            clk.next(5);
+            $assert(cnt == EXPECT);
+            $finish();
+        }
+    }
+    #[test(t)]
+    module t {
+        var c: logic<8>;
+        inst dut: m1 (o_cnt: c);
+    }
+    "#;
+    for (expect, pass) in [("5", true), ("6", false)] {
+        let code = code.replace("EXPECT", expect);
+        for config in Config::all() {
+            let ir = analyze_top(&code, &config, "t")
+                .unwrap_or_else(|x| panic!("build failed for {config:?}: {x:?}"));
+            let module_name = ir.name.to_string();
+            let result = run_native_testbench(ir, None, module_name).unwrap();
+            assert_eq!(
+                result == TestResult::Pass,
+                pass,
+                "config: {config:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_type_widths_ignore_same_named_locals() {
+    // Every width below names a package constant that `Top` redeclares with a
+    // different value; the package's own constant is the one it means.
+    let code = r#"
+    package pkg {
+        const AW: u32 = 8;
+        const N : u32 = 4;
+        struct Ent {
+            addr: logic<AW>,
+        }
+        struct Arr {
+            a: logic<AW, N>,
+        }
+        struct Nest {
+            e: Ent,
+            x: logic<AW>,
+        }
+        enum Kind: logic<AW> {
+            A,
+            B,
+        }
+        type T = logic<AW>;
+        function f () -> logic<AW> {
+            return '1;
+        }
+    }
+
+    package gpkg::<W: u32> {
+        const GW: u32 = W + 1;
+        struct G {
+            g: logic<GW>,
+        }
+    }
+
+    module Top (
+        o_addr: output logic<32>,
+        o_ent : output logic<32>,
+        o_arr : output logic<32>,
+        o_nest: output logic<32>,
+        o_kind: output logic<32>,
+        o_t   : output logic<32>,
+        o_f   : output logic<32>,
+        o_g   : output logic<32>,
+        o_loc : output logic<32>,
+    ) {
+        const AW: u32 = 3;
+        const N : u32 = 2;
+        const GW: u32 = 1;
+        var e: pkg::Ent;
+        var a: pkg::Arr;
+        var n: pkg::Nest;
+        var k: pkg::Kind;
+        var t: pkg::T;
+        var g: gpkg::<5>::G;
+        var l: logic<AW>;
+        assign e.addr = 8'hff;
+        assign a      = 0;
+        assign n      = 0;
+        assign k      = pkg::Kind::A;
+        assign t      = 0;
+        assign g      = 0;
+        assign l      = 0;
+        assign o_addr = e.addr;
+        assign o_ent  = $bits(e);
+        assign o_arr  = $bits(a);
+        assign o_nest = $bits(n);
+        assign o_kind = $bits(k);
+        assign o_t    = $bits(t);
+        assign o_f    = pkg::f();
+        assign o_g    = $bits(g);
+        assign o_loc  = $bits(l);
+    }
+    "#;
+
+    for config in Config::all() {
+        dbg!(&config);
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+
+        for (port, expected) in [
+            ("o_addr", 0xff),
+            ("o_ent", 8),
+            ("o_arr", 32),
+            ("o_nest", 16),
+            ("o_kind", 8),
+            ("o_t", 8),
+            ("o_f", 0xff),
+            ("o_g", 6),
+            ("o_loc", 3),
+        ] {
+            assert_eq!(
+                sim.get(port).unwrap(),
+                Value::new(expected, 32, false),
+                "{port}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_select_of_defaulted_port() {
+    // The default `0` of an unconnected 256-bit input is a 32-bit expression.
+    // Kept at that width, a select of more than 64 bits of the port yields a
+    // malformed narrow value, and a conditional over it hit an unreachable.
+    use num_bigint::BigUint;
+    let code = r#"
+    module Child (
+        i_sel : input  logic         ,
+        i_wide: input  logic<256> = 0,
+        i_q   : input  logic<128>    ,
+        o_d   : output logic<128>    ,
+    ) {
+        assign o_d = if i_sel ? i_wide[255:128] : i_q;
+    }
+
+    module Top (
+        i_sel: input  logic     ,
+        i_q  : input  logic<128>,
+        o_d  : output logic<128>,
+    ) {
+        inst u: Child (
+            i_sel,
+            i_q  ,
+            o_d  ,
+        );
+    }
+    "#;
+    let q = (BigUint::from(1u32) << 100u32) + 5u32;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("i_q", Value::new_biguint(q.clone(), 128, false));
+        sim.set("i_sel", Value::new(0, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(*sim.get("o_d").unwrap().payload(), q, "{config:?}");
+        sim.set("i_sel", Value::new(1, 1, false));
+        sim.step(&Event::clock(VarId::SYNTHETIC));
+        assert_eq!(
+            *sim.get("o_d").unwrap().payload(),
+            BigUint::from(0u32),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn a_four_state_shift_past_the_width_moves_the_unknown_bits_out_too() {
+    // A count at or past the width clears or sign-fills the unknown bits
+    // just like the payload.
+    let code = r#"
+module Top (
+    n: input u32,
+    a: input signed logic<63>,
+    b: input logic<63>,
+    sar: output signed logic<63>,
+    shr: output logic<63>,
+    shl: output logic<63>,
+) {
+    assign sar = a >>> n;
+    assign shr = b >> n;
+    assign shl = b << n;
+}
+"#;
+    let full = (1u128 << 63) - 1;
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for n in [63, 64, 65, 127, 200] {
+            sim.set("n", Value::new(n, 32, false));
+            sim.set("b", Value::from_u128(0x5, 0x28, 63, false));
+            for (sign_mask, fill) in [(0, 0), (1 << 62, full)] {
+                sim.set("a", Value::from_u128(0x5, 0x28 | sign_mask, 63, false));
+                let want = Value::from_u128(0, fill, 63, false);
+                assert_eq!(sim.get("sar").unwrap(), want, "n={n} {config:?}");
+            }
+            let zero = Value::new(0, 63, false);
+            assert_eq!(sim.get("shr").unwrap(), zero, "n={n} {config:?}");
+            assert_eq!(sim.get("shl").unwrap(), zero, "n={n} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wide_shift_count_past_64_bits_shifts_everything_out() {
+    // Every bit of the count takes part, so 2^64 + 1 is not a shift by one.
+    let code = r#"
+module Top (
+    amount: input logic<70>,
+    huge: input logic<200>,
+    value: input logic<130>,
+    svalue: input signed logic<130>,
+    shl: output logic<130>,
+    shr: output logic<130>,
+    sar: output signed logic<130>,
+    shl_huge: output logic<130>,
+) {
+    assign shl_huge = value << huge;
+    assign shl = value << amount;
+    assign shr = value >> amount;
+    assign sar = svalue >>> amount;
+}
+"#;
+    let ones = (num_bigint::BigUint::from(1u8) << 130u32) - 1u8;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("value", Value::new(0x55, 130, false));
+        sim.set("svalue", Value::new_biguint(ones.clone(), 130, false));
+        for count in [
+            130u128,
+            (1 << 38) | 1,
+            1 << 63,
+            1 << 64,
+            (1 << 64) + 1,
+            (1 << 69) | 3,
+        ] {
+            sim.set("amount", Value::from_u128(count, 0, 70, false));
+            let zero = Value::new(0, 130, false);
+            assert_eq!(sim.get("shl").unwrap(), zero, "{count} {config:?}");
+            assert_eq!(sim.get("shr").unwrap(), zero, "{count} {config:?}");
+            let all = Value::new_biguint(ones.clone(), 130, false);
+            assert_eq!(sim.get("sar").unwrap(), all, "{count} {config:?}");
+        }
+        let huge = (num_bigint::BigUint::from(1u8) << 150u32) | num_bigint::BigUint::from(1u8);
+        sim.set("huge", Value::new_biguint(huge, 200, false));
+        let zero = Value::new(0, 130, false);
+        assert_eq!(sim.get("shl_huge").unwrap(), zero, "{config:?}");
+    }
+}
+
+#[test]
+fn an_unknown_bit_above_64_in_a_shift_count_makes_a_narrow_shift_unknown() {
+    // An unknown bit anywhere in the count makes the whole result unknown.
+    let code = r#"
+module Top (
+    amount: input logic<70>,
+    value: input logic<8>,
+    svalue: input signed logic<8>,
+    shl: output logic<8>,
+    shr: output logic<8>,
+    sar: output signed logic<8>,
+) {
+    assign shl = value << amount;
+    assign shr = value >> amount;
+    assign sar = svalue >>> amount;
+}
+"#;
+    let unknown = Value::from_u128(0, 0xff, 8, false);
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("value", Value::new(0x55, 8, false));
+        sim.set("svalue", Value::new(0x85, 8, false));
+        for bit in [2, 64, 69] {
+            sim.set("amount", Value::from_u128(0, 1 << bit, 70, false));
+            for port in ["shl", "shr", "sar"] {
+                let got = sim.get(port).unwrap();
+                assert_eq!(got, unknown, "{port} bit {bit} {config:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_condition_wider_than_128_bits_holds_on_any_known_one() {
+    // Every bit of the condition counts, also above bit 127, where the JIT
+    // holds it as a pointer to its buffer.
+    let code = r#"
+module Top (
+    sel: input logic<130>,
+    a: input logic<8>,
+    b: input logic<8>,
+    t: output logic<8>,
+    w: output logic<130>,
+    i: output logic<8>,
+) {
+    assign t = if sel ? a : b;
+    assign w = if sel ? {a, 122'd0} : 130'd1;
+    always_comb {
+        if sel {
+            i = a;
+        } else {
+            i = b;
+        }
+    }
+}
+"#;
+    use num_bigint::BigUint;
+    let bit = |n: u32| BigUint::from(1u8) << n;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("a", Value::new(0xa5, 8, false));
+        sim.set("b", Value::new(0x3c, 8, false));
+        let mut cases = vec![
+            (BigUint::from(0u8), BigUint::from(0u8), false),
+            (bit(100), BigUint::from(0u8), true),
+            (bit(129), BigUint::from(0u8), true),
+        ];
+        if config.use_4state {
+            cases.push((bit(129), bit(3), true));
+        }
+        for (payload, mask, holds) in cases {
+            let label = format!("sel={payload:#x} mask={mask:#x} {config:?}");
+            let mut sel = Value::new_biguint(payload, 130, false);
+            if let Value::BigUint(x) = &mut sel {
+                *x.mask_xz = mask;
+            }
+            sim.set("sel", sel);
+            let (narrow, wide) = if holds {
+                (0xa5, BigUint::from(0xa5u8) << 122u32)
+            } else {
+                (0x3c, BigUint::from(1u8))
+            };
+            assert_eq!(
+                sim.get("t").unwrap(),
+                Value::new(narrow, 8, false),
+                "{label}"
+            );
+            assert_eq!(
+                sim.get("i").unwrap(),
+                Value::new(narrow, 8, false),
+                "{label}"
+            );
+            assert_eq!(
+                sim.get("w").unwrap(),
+                Value::new_biguint(wide, 130, false),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_known_bit_decides_a_wide_four_state_reduction() {
+    // An unknown bit leaves `|`, `!` and `&` unknown only when no known bit
+    // decides them: a known 1 for an OR, a known 0 for an AND.
+    let code = r#"
+module Top (
+    x: input logic<130>,
+    or_r: output logic,
+    nor_r: output logic,
+    not_r: output logic,
+    and_r: output logic,
+    nand_r: output logic,
+) {
+    assign or_r = |x;
+    assign nor_r = ~|x;
+    assign not_r = !x;
+    assign and_r = &x;
+    assign nand_r = ~&x;
+}
+"#;
+    use num_bigint::BigUint;
+    let ones = (BigUint::from(1u8) << 130u32) - 1u8;
+    let x_bit = BigUint::from(1u8) << 3u32;
+    let known = Value::new(1, 1, false);
+    let known_zero = Value::new(0, 1, false);
+    let unknown = Value::from_u128(0, 1, 1, false);
+    // (payload, mask, |x, &x)
+    let cases = [
+        (
+            BigUint::from(1u8) << 100u32,
+            x_bit.clone(),
+            &known,
+            &known_zero,
+        ),
+        (BigUint::from(0u8), x_bit.clone(), &unknown, &known_zero),
+        (&ones ^ &x_bit, x_bit.clone(), &known, &unknown),
+    ];
+    let not = |v: &Value| {
+        if *v == known {
+            known_zero.clone()
+        } else if *v == known_zero {
+            known.clone()
+        } else {
+            unknown.clone()
+        }
+    };
+    for config in Config::all().into_iter().filter(|c| c.use_4state) {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        for (payload, mask, or, and) in &cases {
+            let label = format!("x={payload:#x} mask={mask:#x} {config:?}");
+            let mut x = Value::new_biguint(payload.clone(), 130, false);
+            if let Value::BigUint(v) = &mut x {
+                *v.mask_xz = mask.clone();
+            }
+            sim.set("x", x);
+            assert_eq!(&sim.get("or_r").unwrap(), *or, "{label}");
+            assert_eq!(sim.get("nor_r").unwrap(), not(or), "{label}");
+            assert_eq!(sim.get("not_r").unwrap(), not(or), "{label}");
+            assert_eq!(&sim.get("and_r").unwrap(), *and, "{label}");
+            assert_eq!(sim.get("nand_r").unwrap(), not(and), "{label}");
+        }
+    }
+}
+
+#[test]
+fn an_array_literal_element_is_sized_in_its_element_width() {
+    // `in0 + in1` is assigned to an 8-bit element, so it must not wrap at
+    // the 4 bits of its operands.
+    let code = r#"
+module Top (
+    clk: input clock,
+    in0: input logic<4>,
+    in1: input logic<4>,
+    q_ff: output logic<8>,
+    q_call: output logic<8>,
+    q_assign: output logic<8>,
+    q_struct: output logic<8>,
+) {
+    struct S {
+        hi: logic<4>,
+        lo: logic<4>,
+    }
+    var ss: S[2];
+    always_comb {
+        ss       = '{in0 + in1, 0};
+        q_struct = ss[0];
+    }
+    function f (x: input logic<8>[1]) -> logic<8> {
+        return x[0];
+    }
+    var arr: logic<8>[2];
+    always_ff (clk) {
+        q_ff = f('{in0 + in1});
+    }
+    assign q_call = f('{in0 + in1});
+    always_comb {
+        arr = '{in0 + in1, default: in0 + in1 + 1};
+        q_assign = arr[0] + arr[1];
+    }
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        let clk = sim.get_clock("clk").unwrap();
+        sim.set("in0", Value::new(0xf, 4, false));
+        sim.set("in1", Value::new(0xf, 4, false));
+        sim.step(&clk);
+        for (port, want) in [
+            ("q_ff", 0x1e),
+            ("q_call", 0x1e),
+            ("q_assign", 0x3d),
+            ("q_struct", 0x1e),
+        ] {
+            let want = Value::new(want, 8, false);
+            assert_eq!(sim.get(port).unwrap(), want, "{port} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn a_packed_array_literal_fills_from_the_highest_index() {
+    // A packed dimension is declared `[N-1:0]`, so the first item of an
+    // assignment pattern lands in its highest index (IEEE 1800-2023 10.9.1).
+    let code = r#"
+module Top (
+    in0: input logic<4>,
+    q_assign: output logic<8>,
+    q_index: output logic<4>,
+    q_comb: output logic<8>,
+    q_nested: output logic<16>,
+    q_unpacked0: output logic<8>,
+    q_unpacked1: output logic<8>,
+    q_const: output logic<8>,
+    q_call: output logic<4>,
+    q_element: output logic<16>,
+    q_rows: output logic<16>,
+    q_uneven: output logic<12>,
+) {
+    function f (x: input logic<2, 4>) -> logic<4> {
+        return x[1];
+    }
+    const C: logic<2, 4> = '{4'h1, 4'h2};
+    var p: logic<2, 4>;
+    var r: logic<2, 4>;
+    var n: logic<2, 2, 4>;
+    var m: logic<2, 4> [2];
+    var e: logic<2, 2, 4>;
+    var w: logic<2, 2, 4>;
+    var u: logic<3, 2, 2>;
+    always_comb {
+        e    = 0;
+        e[1] = '{in0, 4'h2};
+    }
+    always_comb {
+        w[1] = '{in0, 4'h2};
+        w[0] = '{4'h3, 4'h4};
+    }
+    always_comb {
+        u    = 0;
+        u[2] = '{2'h1, 2'h2};
+    }
+    assign q_element = e;
+    assign q_rows    = w;
+    assign q_uneven  = u;
+    assign p = '{in0, 4'h2};
+    assign q_assign = p;
+    assign q_index = p[1];
+    always_comb {
+        r      = '{4'h3, in0};
+        q_comb = r;
+    }
+    assign n = '{'{in0, 4'h2}, '{4'h3, 4'h4}};
+    assign q_nested = n;
+    assign m = '{'{in0, 4'h2}, '{4'h3, 4'h4}};
+    assign q_unpacked0 = m[0];
+    assign q_unpacked1 = m[1];
+    assign q_const = C;
+    assign q_call = f('{in0, 4'h2});
+}
+"#;
+    for config in Config::all() {
+        let ir = analyze(code, &config);
+        let mut sim = Simulator::new(ir, None);
+        sim.set("in0", Value::new(0x1, 4, false));
+        for (port, width, want) in [
+            ("q_assign", 8, 0x12),
+            ("q_index", 4, 0x1),
+            ("q_comb", 8, 0x31),
+            ("q_nested", 16, 0x1234),
+            ("q_unpacked0", 8, 0x12),
+            ("q_unpacked1", 8, 0x34),
+            ("q_const", 8, 0x12),
+            ("q_call", 4, 0x1),
+            ("q_element", 16, 0x1200),
+            ("q_rows", 16, 0x1234),
+            ("q_uneven", 12, 0x600),
+        ] {
+            let want = Value::new(want, width, false);
+            assert_eq!(sim.get(port).unwrap(), want, "{port} {config:?}");
+        }
+    }
+}
+
+#[test]
+fn operations_wider_than_the_packed_helper_width_run_on_every_config() {
+    use num_bigint::BigUint;
+
+    // The JIT and AOT-C wide helpers take the width in 16 bits, some of them
+    // rounded up to whole words, so wider operations must still compute
+    // right, on the interpreter.
+    for width in [65500usize, 65535, 70000] {
+        let code = format!(
+            r#"
+module Top (
+    i : input  logic<{width}>,
+    sh: input  logic<32>,
+    n : output logic<{width}>,
+    a : output logic,
+    s : output logic<{width}>,
+    t : output logic<{width}>,
+) {{
+    var si: signed logic<{width}>;
+    assign si = i;
+    assign n  = ~i;
+    assign a  = &i;
+    assign s  = si >>> 1;
+    assign t  = si >>> sh;
+}}
+"#
+        );
+        let ones = (BigUint::from(1u32) << width) - 1u32;
+        let top = BigUint::from(1u32) << (width - 1);
+        let next = BigUint::from(1u32) << (width - 2);
+        let cases = [
+            (top.clone(), &ones ^ &top, 0u32, &top | &next),
+            (ones.clone(), BigUint::from(0u32), 1, ones.clone()),
+        ];
+        for config in Config::all() {
+            let ir = analyze(&code, &config);
+            let mut sim = Simulator::new(ir, None);
+            sim.set("sh", Value::new(1, 32, false));
+            for (i, n, a, s) in &cases {
+                sim.set("i", Value::new_biguint(i.clone(), width, false));
+                let mut get = |port| sim.get(port).unwrap().payload().into_owned();
+                assert_eq!(get("n"), *n, "n {width} {config:?}");
+                assert_eq!(get("a"), BigUint::from(*a), "a {width} {config:?}");
+                assert_eq!(get("s"), *s, "s {width} {config:?}");
+                assert_eq!(get("t"), *s, "t {width} {config:?}");
+            }
         }
     }
 }

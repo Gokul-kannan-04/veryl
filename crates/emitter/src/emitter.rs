@@ -16,12 +16,13 @@ use veryl_analyzer::definition_table::{self, Definition};
 use veryl_analyzer::generic_inference_table::{self, InferredApply};
 use veryl_analyzer::ir::{self, IrResult};
 use veryl_analyzer::literal::{Literal, TypeLiteral};
-use veryl_analyzer::msb_table;
+use veryl_analyzer::msb_table::{self, MsbDimension};
 use veryl_analyzer::namespace::{DefineContext, Namespace};
 use veryl_analyzer::reset_value_table;
 use veryl_analyzer::resolved_type_table;
 use veryl_analyzer::scope;
 use veryl_analyzer::symbol::Direction as SymDirection;
+use veryl_analyzer::symbol::Type as SymType;
 use veryl_analyzer::symbol::TypeModifierKind as SymTypeModifierKind;
 use veryl_analyzer::symbol::{
     Affiliation, GenericMap, GenericTables, Port, Symbol, SymbolId, SymbolKind, TestType, TypeKind,
@@ -812,7 +813,7 @@ impl Emitter {
         {
             self.global_function_identifier_token(&arg.identifier_token, symbol)
         } else {
-            emitting_identifier_token(&arg.identifier_token, symbol)
+            emitting_identifier_token(&arg.identifier_token, symbol, &self.build_opt)
         };
         self.veryl_token(&text);
         self.push_resolved_identifier(&text.to_string());
@@ -1147,9 +1148,10 @@ impl Emitter {
 
     fn always_ff_implicit_clock_event(&mut self) {
         let symbol = symbol_table::get(self.default_clock.unwrap()).unwrap();
-        let (clock_kind, prefix, suffix) = match symbol.kind {
-            SymbolKind::Port(x) => (x.r#type.kind, x.prefix.clone(), x.suffix.clone()),
-            SymbolKind::Variable(x) => (x.r#type.kind, x.prefix.clone(), x.suffix.clone()),
+        let (prefix, suffix) = get_variable_prefix_suffix(&symbol, &self.build_opt);
+        let clock_kind = match &symbol.kind {
+            SymbolKind::Port(x) => x.r#type.kind.clone(),
+            SymbolKind::Variable(x) => x.r#type.kind.clone(),
             _ => unreachable!(),
         };
         let clock_type = match clock_kind {
@@ -1204,7 +1206,11 @@ impl Emitter {
             })
             .unwrap();
 
-        let token = emitting_identifier_token(&VerylToken::new(symbol.token), Some(&symbol));
+        let token = emitting_identifier_token(
+            &VerylToken::new(symbol.token),
+            Some(&symbol),
+            &self.build_opt,
+        );
 
         match reset_type {
             ResetType::AsyncHigh => {
@@ -1228,21 +1234,68 @@ impl Emitter {
         self.reset_active_low = matches!(reset_type, ResetType::AsyncLow | ResetType::SyncLow);
     }
 
+    /// Symbols of the identifiers in a hierarchical identifier.
+    /// They are taken from the resolved path, since resolving one of them
+    /// alone may find another symbol of the same name.
+    fn hierarchical_identifier_symbols(arg: &HierarchicalIdentifier) -> Vec<Option<Rc<Symbol>>> {
+        let len = arg.hierarchical_identifier_list0.len() + 1;
+        let Ok(resolved) = symbol_table::resolve(arg) else {
+            return vec![None; len];
+        };
+
+        // `full_path` may be shorter than the identifiers if it reaches
+        // a SystemVerilog member.
+        let mut ret: Vec<_> = (0..len - 1)
+            .map(|i| {
+                resolved
+                    .full_path
+                    .get(i)
+                    .and_then(|x| symbol_table::get_rc(*x))
+            })
+            .collect();
+        ret.push(Some(Rc::clone(&resolved.found)));
+        ret
+    }
+
+    /// Text of a hierarchical identifier as emitted by `hierarchical_identifier`.
+    fn hierarchical_identifier_text(&self, arg: &HierarchicalIdentifier) -> String {
+        let symbols = Self::hierarchical_identifier_symbols(arg);
+        let mut ret = String::new();
+
+        let token = emitting_identifier_token(
+            &arg.identifier.identifier_token,
+            symbols[0].as_deref(),
+            &self.build_opt,
+        );
+        ret.push_str(&token.to_string());
+
+        for x in &arg.hierarchical_identifier_list {
+            let mut stringifier = Stringifier::new();
+            stringifier.select(&x.select);
+            ret.push_str(stringifier.as_str());
+        }
+
+        for (i, x) in arg.hierarchical_identifier_list0.iter().enumerate() {
+            ret.push('.');
+            let token = emitting_identifier_token(
+                &x.identifier.identifier_token,
+                symbols[i + 1].as_deref(),
+                &self.build_opt,
+            );
+            ret.push_str(&token.to_string());
+            for x in &x.hierarchical_identifier_list0_list {
+                let mut stringifier = Stringifier::new();
+                stringifier.select(&x.select);
+                ret.push_str(stringifier.as_str());
+            }
+        }
+
+        ret
+    }
+
     fn always_ff_reset_exist_in_sensitivity_list(&mut self, arg: &AlwaysFfReset) -> bool {
         if let Ok(found) = symbol_table::resolve(arg.hierarchical_identifier.as_ref()) {
-            let reset_kind = match &found.found.kind {
-                SymbolKind::Port(x) => x.r#type.kind.clone(),
-                SymbolKind::Variable(x) => x.r#type.kind.clone(),
-                SymbolKind::ModportVariableMember(x) => {
-                    let symbol = symbol_table::get(x.variable).unwrap();
-                    if let SymbolKind::Variable(x) = symbol.kind {
-                        x.r#type.kind
-                    } else {
-                        unreachable!();
-                    }
-                }
-                _ => unreachable!(),
-            };
+            let reset_kind = get_variable_type_kind(&found.found).unwrap();
 
             match reset_kind {
                 TypeKind::ResetAsyncHigh | TypeKind::ResetAsyncLow => true,
@@ -1536,10 +1589,6 @@ impl Emitter {
     fn emit_generate_named_block(&mut self, arg: &GenerateNamedBlock, prefix: &str) {
         self.in_generate_block.push(());
 
-        self.default_block = Some(emitting_identifier_token(
-            &arg.identifier.identifier_token,
-            None,
-        ));
         // The brace carries the comments written at the top of the block, and
         // emitting them with it would put them between `begin` and the label.
         let mut begin = arg.l_brace.l_brace_token.replace(&format!("{prefix}begin"));
@@ -2541,6 +2590,7 @@ impl Emitter {
                 scope::intern_namespace(&symbol.namespace),
                 &symbol.namespace.define_context,
                 Some(&map),
+                None,
             );
             type_symbol.ok().map(|x| {
                 (
@@ -3016,7 +3066,7 @@ impl Emitter {
         for source in base.kind.get_mixin_sources() {
             let (scope, define_context) = scope::token_scope(source.paths[0].base.id)?;
             let (Ok(source_symbol), source_path) =
-                resolve_generic_path(source, scope, &define_context, Some(&maps))
+                resolve_generic_path(source, scope, &define_context, Some(&maps), None)
             else {
                 continue;
             };
@@ -3094,7 +3144,10 @@ impl Emitter {
         }
 
         let map = self.get_current_interface_map(&caller);
-        let found = map.id.and_then(symbol_table::get).unwrap_or(caller);
+        let found = map
+            .id
+            .and_then(symbol_table::get)
+            .unwrap_or_else(|| (*caller).clone());
         Self::get_mixin_source_map(&found, map, interface)
     }
 
@@ -3426,21 +3479,14 @@ impl Emitter {
     ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
         let path: GenericSymbolPath = arg.into();
 
-        let (result, mapped_path) = self.resolve_generic_path(&path, None);
-        // GenericParameter resolved in the function namespace takes priority over the caller,
-        // so fall through to the bound_namespace lookup to find the actual generic argument.
-        let is_generic_param = result
-            .as_ref()
-            .ok()
-            .is_some_and(|r| matches!(r.found.kind, SymbolKind::GenericParameter(_)));
-        if (result.is_ok() && !is_generic_param) || self.bound_namespace.is_none() {
-            return (result, mapped_path);
-        }
-
-        // For unbound function, resolved generic params are in the binding (caller) namespace.
-        // Substituting the mapped path again would replace an argument that shares its
-        // name with a generic parameter.
-        self.resolve_generic_path(&path, self.bound_namespace.as_ref())
+        // Generic arguments are seen from the caller namespace, other names from
+        // where they are written.
+        let is_generic_arg = self.generic_map.last().is_some_and(|maps| {
+            maps.iter()
+                .any(|x| x.argument(&path.paths[0].base).is_some())
+        });
+        let namespace = self.bound_namespace.as_ref().filter(|_| is_generic_arg);
+        self.resolve_generic_path(&path, namespace)
     }
 
     fn resolve_generic_path(
@@ -3455,10 +3501,17 @@ impl Emitter {
                 scope::intern_namespace(namespace),
                 &namespace.define_context,
                 generic_map,
+                self.bound_namespace.as_ref(),
             )
         } else {
             let (scope, define_context) = scope::token_scope(path.paths[0].base.id).unwrap();
-            resolve_generic_path(path, scope, &define_context, generic_map)
+            resolve_generic_path(
+                path,
+                scope,
+                &define_context,
+                generic_map,
+                self.bound_namespace.as_ref(),
+            )
         }
     }
 
@@ -3745,12 +3798,12 @@ impl VerylWalker for Emitter {
     /// Semantic action for non-terminal 'Msb'
     fn msb(&mut self, arg: &Msb) {
         let identifier = self.resolved_identifier.last().unwrap();
-        let demension_number = msb_table::get(arg.msb_token.token.id).unwrap();
-
-        let text = if demension_number == 0 {
-            format!("($bits({identifier}) - 1)")
-        } else {
-            format!("($size({identifier}, {demension_number}) - 1)")
+        let text = match msb_table::get(arg.msb_token.token.id).unwrap() {
+            MsbDimension::Bits(selects) => {
+                let selects = "[0]".repeat(selects);
+                format!("($bits({identifier}{selects}) - 1)")
+            }
+            MsbDimension::Size(number) => format!("($size({identifier}, {number}) - 1)"),
         };
         self.token(&arg.msb_token.replace(&text));
     }
@@ -3851,7 +3904,6 @@ impl VerylWalker for Emitter {
 
     /// Semantic action for non-terminal 'HierarchicalIdentifier'
     fn hierarchical_identifier(&mut self, arg: &HierarchicalIdentifier) {
-        let list_len = &arg.hierarchical_identifier_list0.len();
         let array_size = if self.build_opt.flatten_array_interface
             && !arg.hierarchical_identifier_list.is_empty()
         {
@@ -3860,12 +3912,8 @@ impl VerylWalker for Emitter {
             vec![]
         };
 
-        if *list_len == 0 {
-            let symbol = symbol_table::resolve(arg).ok().map(|x| Rc::clone(&x.found));
-            self.emit_identifier(&arg.identifier, symbol.as_deref());
-        } else {
-            self.identifier(&arg.identifier);
-        }
+        let symbols = Self::hierarchical_identifier_symbols(arg);
+        self.emit_identifier(&arg.identifier, symbols[0].as_deref());
 
         if array_size.len() > 1 {
             let select: Vec<_> = arg
@@ -3882,12 +3930,7 @@ impl VerylWalker for Emitter {
 
         for (i, x) in arg.hierarchical_identifier_list0.iter().enumerate() {
             self.dot(&x.dot);
-            if (i + 1) == *list_len {
-                let symbol = symbol_table::resolve(arg).ok().map(|x| Rc::clone(&x.found));
-                self.emit_identifier(&x.identifier, symbol.as_deref());
-            } else {
-                self.identifier(&x.identifier);
-            }
+            self.emit_identifier(&x.identifier, symbols[i + 1].as_deref());
             for x in &x.hierarchical_identifier_list0_list {
                 self.select(&x.select);
             }
@@ -4022,6 +4065,11 @@ impl VerylWalker for Emitter {
             self.push_resolved_identifier("[0]");
         } else {
             self.scoped_identifier(&arg.scoped_identifier);
+            // Only a type has a width here.
+            if let Some(ref x) = arg.expression_identifier_opt {
+                self.space(1);
+                self.width(&x.width);
+            }
             for x in &arg.expression_identifier_list {
                 self.select(&x.select);
             }
@@ -5553,15 +5601,14 @@ impl VerylWalker for Emitter {
                 _ => {}
             };
 
-            let mut stringifier = Stringifier::new();
-            stringifier.hierarchical_identifier(&arg.hierarchical_identifier);
+            let text = self.hierarchical_identifier_text(&arg.hierarchical_identifier);
             let token = arg
                 .hierarchical_identifier
                 .identifier
                 .identifier_token
-                .replace(stringifier.as_str());
+                .replace(&text);
 
-            self.reset_signal = Some(emitting_identifier_token(&token, Some(&found.found)));
+            self.reset_signal = Some(token);
             self.reset_active_low = matches!(reset_type, ResetType::AsyncLow | ResetType::SyncLow);
         } else {
             unreachable!()
@@ -5884,7 +5931,7 @@ impl VerylWalker for Emitter {
         self.enum_width = r#enum.width;
         self.emit_enum_implicit_valiant = matches!(
             r#enum.encoding,
-            EnumEncodingItem::OneHot | EnumEncodingItem::Gray
+            EnumEncodingItem::Onehot | EnumEncodingItem::Gray
         ) || enum_list_has_conditional_attribute(&arg.enum_list);
 
         self.token(
@@ -6684,8 +6731,10 @@ impl VerylWalker for Emitter {
     fn module_declaration(&mut self, arg: &ModuleDeclaration) {
         let symbol = symbol_table::resolve(arg.identifier.as_ref()).unwrap();
         let ports = if let SymbolKind::Module(ref x) = symbol.found.kind {
-            // Native test modules don't need SV output (simulator runs them directly via IR)
-            if matches!(&x.test, Some(test) if matches!(test.r#type, TestType::Native)) {
+            // Native test and testbench modules don't need SV output (simulator runs them directly via IR)
+            if matches!(&x.test, Some(test) if matches!(test.r#type, TestType::Native))
+                || x.testbench
+            {
                 return;
             }
             self.default_clock = x.default_clock;
@@ -6887,7 +6936,16 @@ impl VerylWalker for Emitter {
         self.str(")");
         self.space(1);
         self.generate_named_block(&arg.generate_named_block);
+        // An unlabeled branch takes the label of this `if`, not that of a
+        // block nested in the previous branch. Comments stay with the `if`.
+        let mut label = emitting_identifier_token(
+            &arg.generate_named_block.identifier.identifier_token,
+            None,
+            &self.build_opt,
+        );
+        label.comments.clear();
         for x in &arg.generate_if_declaration_list {
+            self.default_block = Some(label.clone());
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
@@ -6900,6 +6958,7 @@ impl VerylWalker for Emitter {
             self.generate_optional_named_block(&x.generate_optional_named_block);
         }
         if let Some(ref x) = arg.generate_if_declaration_opt {
+            self.default_block = Some(label);
             self.space(1);
             self.r#else(&x.r#else);
             self.space(1);
@@ -7602,21 +7661,13 @@ pub fn symbol_string(
             }
         }
         SymbolKind::GenericParameter(_) | SymbolKind::GenericConst(_) => (),
-        SymbolKind::Port(x) => {
-            if let Some(ref x) = x.prefix {
+        SymbolKind::Port(_) | SymbolKind::Variable(_) => {
+            let (prefix, suffix) = get_variable_prefix_suffix(symbol, &context.build_opt);
+            if let Some(ref x) = prefix {
                 ret.push_str(x);
             }
             ret.push_str(&token_text);
-            if let Some(ref x) = x.suffix {
-                ret.push_str(x);
-            }
-        }
-        SymbolKind::Variable(x) => {
-            if let Some(ref x) = x.prefix {
-                ret.push_str(x);
-            }
-            ret.push_str(&token_text);
-            if let Some(ref x) = x.suffix {
+            if let Some(ref x) = suffix {
                 ret.push_str(x);
             }
         }
@@ -7680,6 +7731,7 @@ fn get_variable_type_kind(symbol: &Symbol) -> Option<TypeKind> {
     match &symbol.kind {
         SymbolKind::Port(x) => Some(x.r#type.kind.clone()),
         SymbolKind::Variable(x) => Some(x.r#type.kind.clone()),
+        SymbolKind::StructMember(x) => Some(x.r#type.kind.clone()),
         SymbolKind::ModportVariableMember(x) => {
             let symbol = symbol_table::get(x.variable).unwrap();
             get_variable_type_kind(&symbol)
@@ -7688,13 +7740,66 @@ fn get_variable_type_kind(symbol: &Symbol) -> Option<TypeKind> {
     }
 }
 
-fn get_variable_prefix_suffix(symbol: &Symbol) -> (Option<String>, Option<String>) {
+/// The clock/reset kind shared by all members of a struct type.
+fn struct_clock_reset_kind(r#type: &SymType) -> Option<TypeKind> {
+    let TypeKind::UserDefined(x) = &r#type.kind else {
+        return None;
+    };
+    let symbol = symbol_table::get(x.symbol?)?;
     match &symbol.kind {
-        SymbolKind::Port(x) => (x.prefix.clone(), x.suffix.clone()),
-        SymbolKind::Variable(x) => (x.prefix.clone(), x.suffix.clone()),
+        SymbolKind::Struct(x) => x.clock_reset_kind(),
+        SymbolKind::TypeDef(x) => struct_clock_reset_kind(x.r#type.as_ref()?),
+        _ => None,
+    }
+}
+
+/// Prefix and suffix added to the name of a clock/reset signal,
+/// which follow the polarity given by the build option.
+fn signal_prefix_suffix(kind: &TypeKind, build_opt: &Build) -> (Option<String>, Option<String>) {
+    match kind {
+        TypeKind::Clock => match build_opt.clock_type {
+            ClockType::PosEdge => (
+                build_opt.clock_posedge_prefix.clone(),
+                build_opt.clock_posedge_suffix.clone(),
+            ),
+            ClockType::NegEdge => (
+                build_opt.clock_negedge_prefix.clone(),
+                build_opt.clock_negedge_suffix.clone(),
+            ),
+        },
+        TypeKind::Reset => match build_opt.reset_type {
+            ResetType::AsyncHigh | ResetType::SyncHigh => (
+                build_opt.reset_high_prefix.clone(),
+                build_opt.reset_high_suffix.clone(),
+            ),
+            ResetType::AsyncLow | ResetType::SyncLow => (
+                build_opt.reset_low_prefix.clone(),
+                build_opt.reset_low_suffix.clone(),
+            ),
+        },
+        _ => (None, None),
+    }
+}
+
+fn variable_prefix_suffix(r#type: &SymType, build_opt: &Build) -> (Option<String>, Option<String>) {
+    // A struct made of clock/reset only is named as the clock/reset.
+    if let Some(kind) = struct_clock_reset_kind(r#type) {
+        signal_prefix_suffix(&kind, build_opt)
+    } else {
+        signal_prefix_suffix(&r#type.kind, build_opt)
+    }
+}
+
+fn get_variable_prefix_suffix(
+    symbol: &Symbol,
+    build_opt: &Build,
+) -> (Option<String>, Option<String>) {
+    match &symbol.kind {
+        SymbolKind::Port(x) => variable_prefix_suffix(&x.r#type, build_opt),
+        SymbolKind::Variable(x) => variable_prefix_suffix(&x.r#type, build_opt),
         SymbolKind::ModportVariableMember(x) => {
             let symbol = symbol_table::get(x.variable).unwrap();
-            get_variable_prefix_suffix(&symbol)
+            get_variable_prefix_suffix(&symbol, build_opt)
         }
         _ => (None, None),
     }
@@ -7713,24 +7818,34 @@ fn identifier_token_with_prefix_suffix(
     }
 }
 
-fn emitting_identifier_token(token: &VerylToken, symbol: Option<&Symbol>) -> VerylToken {
+fn emitting_identifier_token(
+    token: &VerylToken,
+    symbol: Option<&Symbol>,
+    build_opt: &Build,
+) -> VerylToken {
     let (prefix, suffix) = if let Some(symbol) = symbol {
-        get_variable_prefix_suffix(symbol)
+        get_variable_prefix_suffix(symbol, build_opt)
     } else {
         (None, None)
     };
     identifier_token_with_prefix_suffix(token, &prefix, &suffix)
 }
 
+/// `caller` is the namespace which the global function containing `path` is
+/// emitted into.
 pub fn resolve_generic_path(
     path: &GenericSymbolPath,
     scope: scope::ScopeId,
     define_context: &DefineContext,
     generic_maps: Option<&Vec<GenericMap>>,
+    caller: Option<&Namespace>,
 ) -> (Result<Rc<ResolveResult>, ResolveError>, GenericSymbolPath) {
     let mut path = path.clone();
 
     path.resolve_imported(scope, define_context, generic_maps);
+    if let Some(caller) = caller {
+        path.qualify_global_function_arguments(&scope::namespace(scope, define_context), caller);
+    }
     if let Some(maps) = generic_maps {
         // Expanding aliases first exposes the generic parameters inside alias targets, so
         // that a single substitution reaches them too. Substituting a second time instead
@@ -7769,12 +7884,21 @@ pub fn resolve_generic_path(
             let params = symbol.generic_parameters();
             let n_args = path.paths[*i].arguments.len();
 
+            // The argument namespace expansion below needs the query namespace;
+            // build it only on this generic branch rather than on every call.
+            let namespace = scope::namespace(scope, define_context);
+
             // Apply default value
             for param in params.iter().skip(n_args) {
                 let Some(default) = param.1.default_value.as_ref() else {
                     break;
                 };
                 let mut arg = default.clone();
+                let reference = match caller {
+                    Some(caller) if symbol.is_global_function() => caller,
+                    _ => &namespace,
+                };
+                arg.qualify_default_argument(symbol, reference);
                 arg.unalias(None);
                 if let Some(maps) = generic_maps {
                     arg.apply_map(maps);
@@ -7782,9 +7906,6 @@ pub fn resolve_generic_path(
                 path.paths[*i].arguments.push(arg);
             }
 
-            // The argument namespace expansion below needs the query namespace;
-            // build it only on this generic branch rather than on every call.
-            let namespace = scope::namespace(scope, define_context);
             for arg in path.paths[*i].arguments.iter_mut() {
                 arg.unalias(None);
                 if !symbol.is_global_function() {
@@ -7806,9 +7927,9 @@ pub fn resolve_generic_path(
             // Alias target may be a generic parameter if it is defined in a generic package.
             // Need to apply parent's generic map to resolve a generic parameter.
             let map = parent.generic_maps();
-            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map));
+            return resolve_generic_path(&target, target_scope, target_dctx, Some(&map), caller);
         }
-        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps);
+        return resolve_generic_path(&target, target_scope, target_dctx, generic_maps, caller);
     }
 
     (result, path)

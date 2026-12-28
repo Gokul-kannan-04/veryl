@@ -569,6 +569,24 @@ pub enum AnalyzerError {
 
     #[diagnostic(
         severity(Error),
+        code(invalid_export),
+        help(""),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("#[export] {reason}")]
+    InvalidExport {
+        reason: String,
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
         code(invalid_factor),
         help("remove {kind} from expression"),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
@@ -647,11 +665,12 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(invalid_import),
-        help("fix import item"),
+        help("{}", kind.help()),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("This item can't be imported")]
+    #[error("{kind}")]
     InvalidImport {
+        kind: InvalidImportKind,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -1108,8 +1127,25 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("$tb/$comp components can only be used inside a test module")]
+    #[error("$tb/$comp components can only be used inside a test or testbench module")]
     InvalidTbUsage {
+        #[source_code]
+        input: MultiSources,
+        #[label("Error location")]
+        error_location: SourceSpan,
+        token_source: TokenSource,
+        #[related]
+        instance: Option<InstanceNote>,
+    },
+
+    #[diagnostic(
+        severity(Error),
+        code(invalid_testbench_module_usage),
+        help("a #[testbench] module is not emitted as SystemVerilog"),
+        url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
+    )]
+    #[error("a #[testbench] module can only be instantiated from a test or testbench module")]
+    InvalidTestbenchModuleUsage {
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -1481,7 +1517,7 @@ pub enum AnalyzerError {
     #[diagnostic(
         severity(Error),
         code(mismatch_type),
-        help(""),
+        help("{}", kind.help()),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
     #[error("{kind}")]
@@ -2085,7 +2121,7 @@ pub enum AnalyzerError {
         help(""),
         url("https://doc.veryl-lang.org/book/07_appendix/02_semantic_error.html#{}", self.code().unwrap())
     )]
-    #[error("unassignable type is connected to output port")]
+    #[error("unassignable expression is connected to output")]
     UnassignableOutput {
         #[source_code]
         input: MultiSources,
@@ -2416,6 +2452,7 @@ pub enum AnalyzerError {
     #[error("\"{identifier}\" is unused")]
     UnusedVariable {
         identifier: String,
+        renamed: Option<String>,
         #[source_code]
         input: MultiSources,
         #[label("Error location")]
@@ -2551,37 +2588,11 @@ fn source_with_ordered_context(
     (MultiSources { sources }, ranges)
 }
 
-#[cfg(test)]
-mod ordered_context_tests {
-    use super::*;
-    use miette::SourceCode;
-    use std::path::Path;
-    use veryl_parser::resource_table;
-    use veryl_parser::text_table::{self, TextInfo};
-    use veryl_parser::veryl_token::{Token, TokenSource};
-
-    #[test]
-    fn labels_on_one_line_share_a_source_excerpt() {
-        let text = "before\na = b; b = c;\nafter\n";
-        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
-        let text_id = text_table::set_current_text(TextInfo {
-            text: text.into(),
-            path,
-        });
-        let source = TokenSource::File {
-            path,
-            text: text_id,
-        };
-        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
-        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
-        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
-
-        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
-
-        assert_eq!(input.sources.len(), 2);
-        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
-        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedFix {
+    pub location: SourceSpan,
+    pub token_source: TokenSource,
+    pub replacement: String,
 }
 
 /// Where the instance a diagnostic arose in was instantiated: the diagnostic
@@ -2833,6 +2844,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { input, .. } => input,
             AnalyzerError::InvalidEmbedIdentifier { input, .. } => input,
             AnalyzerError::InvalidEnumVariant { input, .. } => input,
+            AnalyzerError::InvalidExport { input, .. } => input,
             AnalyzerError::InvalidFactor { input, .. } => input,
             AnalyzerError::InvalidForRange { input, .. } => input,
             AnalyzerError::InvalidForStep { input, .. } => input,
@@ -2856,6 +2868,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
@@ -2969,6 +2982,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { input, .. } => input,
             AnalyzerError::InvalidEmbedIdentifier { input, .. } => input,
             AnalyzerError::InvalidEnumVariant { input, .. } => input,
+            AnalyzerError::InvalidExport { input, .. } => input,
             AnalyzerError::InvalidFactor { input, .. } => input,
             AnalyzerError::InvalidForRange { input, .. } => input,
             AnalyzerError::InvalidForStep { input, .. } => input,
@@ -2992,6 +3006,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidStatement { input, .. } => input,
             AnalyzerError::InvalidInitialAssign { input, .. } => input,
             AnalyzerError::InvalidTbUsage { input, .. } => input,
+            AnalyzerError::InvalidTestbenchModuleUsage { input, .. } => input,
             AnalyzerError::InvalidTest { input, .. } => input,
             AnalyzerError::InvalidTypeDeclaration { input, .. } => input,
             AnalyzerError::InvalidUnsizedLiteral { input, .. } => input,
@@ -3071,6 +3086,31 @@ impl AnalyzerError {
         }
     }
 
+    /// A rewrite of the error location that resolves this diagnostic without
+    /// changing the design's behavior, so it is safe to apply unattended.
+    pub fn suggested_fix(&self) -> Option<SuggestedFix> {
+        let (location, token_source, replacement) = match self {
+            AnalyzerError::UnusedVariable {
+                renamed: Some(renamed),
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, renamed),
+            AnalyzerError::WrongSeparator {
+                valid_separator,
+                error_location,
+                token_source,
+                ..
+            } => (error_location, token_source, valid_separator),
+            _ => return None,
+        };
+        Some(SuggestedFix {
+            location: *location,
+            token_source: *token_source,
+            replacement: replacement.clone(),
+        })
+    }
+
     /// A diagnostic reached through another instance is not a new one.
     pub fn same_report(&mut self, other: &mut AnalyzerError) -> bool {
         let this_instance = self.instance_mut().take();
@@ -3112,6 +3152,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { instance, .. } => instance,
             AnalyzerError::InvalidEmbedIdentifier { instance, .. } => instance,
             AnalyzerError::InvalidEnumVariant { instance, .. } => instance,
+            AnalyzerError::InvalidExport { instance, .. } => instance,
             AnalyzerError::InvalidFactor { instance, .. } => instance,
             AnalyzerError::InvalidIdentifier { instance, .. } => instance,
             AnalyzerError::InvalidImport { instance, .. } => instance,
@@ -3139,6 +3180,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance,
             AnalyzerError::InvalidForStep { instance, .. } => instance,
             AnalyzerError::InvalidTbUsage { instance, .. } => instance,
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance,
             AnalyzerError::MissingTbPort { instance, .. } => instance,
             AnalyzerError::UnknownTbPort { instance, .. } => instance,
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance,
@@ -3248,6 +3290,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidEmbedIdentifier { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidEnumVariant { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidExport { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidFactor { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidIdentifier { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidImport { instance, .. } => instance.as_ref(),
@@ -3275,6 +3318,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidForStep { instance, .. } => instance.as_ref(),
             AnalyzerError::InvalidTbUsage { instance, .. } => instance.as_ref(),
+            AnalyzerError::InvalidTestbenchModuleUsage { instance, .. } => instance.as_ref(),
             AnalyzerError::MissingTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::UnknownTbPort { instance, .. } => instance.as_ref(),
             AnalyzerError::ComponentInterfaceMismatch { instance, .. } => instance.as_ref(),
@@ -3384,6 +3428,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidEmbed { token_source, .. } => *token_source,
             AnalyzerError::InvalidEmbedIdentifier { token_source, .. } => *token_source,
             AnalyzerError::InvalidEnumVariant { token_source, .. } => *token_source,
+            AnalyzerError::InvalidExport { token_source, .. } => *token_source,
             AnalyzerError::InvalidFactor { token_source, .. } => *token_source,
             AnalyzerError::InvalidIdentifier { token_source, .. } => *token_source,
             AnalyzerError::InvalidImport { token_source, .. } => *token_source,
@@ -3411,6 +3456,7 @@ impl AnalyzerError {
             AnalyzerError::InvalidForRange { token_source, .. } => *token_source,
             AnalyzerError::InvalidForStep { token_source, .. } => *token_source,
             AnalyzerError::InvalidTbUsage { token_source, .. } => *token_source,
+            AnalyzerError::InvalidTestbenchModuleUsage { token_source, .. } => *token_source,
             AnalyzerError::MissingTbPort { token_source, .. } => *token_source,
             AnalyzerError::UnknownTbPort { token_source, .. } => *token_source,
             AnalyzerError::ComponentInterfaceMismatch { token_source, .. } => *token_source,
@@ -3817,6 +3863,15 @@ impl AnalyzerError {
             instance: None,
         }
     }
+    pub fn invalid_export(reason: &str, token: &TokenRange) -> Self {
+        AnalyzerError::InvalidExport {
+            reason: reason.to_string(),
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
     pub fn invalid_factor(
         identifier: Option<&str>,
         kind: &str,
@@ -3844,8 +3899,9 @@ impl AnalyzerError {
             instance: None,
         }
     }
-    pub fn invalid_import(token: &TokenRange) -> Self {
+    pub fn invalid_import(kind: InvalidImportKind, token: &TokenRange) -> Self {
         AnalyzerError::InvalidImport {
+            kind,
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -4115,6 +4171,16 @@ impl AnalyzerError {
             instance: None,
         }
     }
+
+    pub fn invalid_testbench_module_usage(token: &TokenRange) -> Self {
+        AnalyzerError::InvalidTestbenchModuleUsage {
+            input: source(token),
+            error_location: token.into(),
+            token_source: token.source(),
+            instance: None,
+        }
+    }
+
     pub fn missing_tb_port(name: &str, port: &str, token: &TokenRange) -> Self {
         AnalyzerError::MissingTbPort {
             name: name.into(),
@@ -4854,9 +4920,10 @@ impl AnalyzerError {
             instance: None,
         }
     }
-    pub fn unused_variable(identifier: &str, token: &TokenRange) -> Self {
+    pub fn unused_variable(identifier: &str, renamed: Option<String>, token: &TokenRange) -> Self {
         AnalyzerError::UnusedVariable {
             identifier: identifier.to_string(),
+            renamed,
             input: source(token),
             error_location: token.into(),
             token_source: token.source(),
@@ -4970,6 +5037,12 @@ pub enum ComponentInterfaceMismatchKind {
         method: String,
         declared: u32,
         max: u32,
+    },
+    #[error("argument {position} of method `{method}` takes a reference: {reason}")]
+    InvalidReference {
+        method: String,
+        position: usize,
+        reason: String,
     },
     #[error(
         "interface port `{group}` is bound to interface `{expected}`, but a different interface is connected"
@@ -5161,6 +5234,35 @@ impl fmt::Display for InvalidWavedromKind {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvalidImportKind {
+    NotImportable,
+    SameFilePackage,
+}
+
+impl InvalidImportKind {
+    fn help(&self) -> &'static str {
+        match self {
+            InvalidImportKind::NotImportable => "fix import item",
+            InvalidImportKind::SameFilePackage => {
+                "move the import into the components using it, or the package to another file"
+            }
+        }
+    }
+}
+
+impl fmt::Display for InvalidImportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidImportKind::NotImportable => "This item can't be imported".fmt(f),
+            InvalidImportKind::SameFilePackage => {
+                "A member of a package declared in the same file can't be imported at file scope"
+                    .fmt(f)
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidModifierKind {
     NotTopModule,
     NotClockReset,
@@ -5288,6 +5390,24 @@ pub enum MismatchTypeKind {
         actual: String,
     },
     UnionConstructor,
+    /// A value of another type assigned (or connected, or passed) to a
+    /// `string` or `enum`, which takes only a value of the same type.
+    Assignment {
+        src: String,
+        dst: String,
+        to_enum: bool,
+    },
+}
+
+impl MismatchTypeKind {
+    fn help(&self) -> &'static str {
+        match self {
+            MismatchTypeKind::Assignment { to_enum: true, .. } => {
+                "use a variant of the enum, or convert the value explicitly with `as`"
+            }
+            _ => "",
+        }
+    }
 }
 
 impl fmt::Display for MismatchTypeKind {
@@ -5331,6 +5451,9 @@ impl fmt::Display for MismatchTypeKind {
             MismatchTypeKind::UnionConstructor => {
                 "a union holds one member at a time, so it has no constructor; assign to a member instead".fmt(f)
             }
+            MismatchTypeKind::Assignment { src, dst, .. } => {
+                write!(f, "\"{src}\" can't be assigned to \"{dst}\"")
+            }
         }
     }
 }
@@ -5346,6 +5469,11 @@ pub enum InvalidSelectKind {
         end: usize,
         size: usize,
     },
+    BelowZero {
+        beg: i64,
+        end: i64,
+    },
+    ForEveryIndex(Box<InvalidSelectKind>),
     OutOfDimension {
         dim: usize,
         size: usize,
@@ -5368,6 +5496,16 @@ impl fmt::Display for InvalidSelectKind {
                 } else {
                     format!("out of range [{beg}:{end}] > {size}").fmt(f)
                 }
+            }
+            InvalidSelectKind::BelowZero { beg, end } => {
+                if beg == end {
+                    format!("out of range [{beg}] < 0").fmt(f)
+                } else {
+                    format!("out of range [{beg}:{end}] < 0").fmt(f)
+                }
+            }
+            InvalidSelectKind::ForEveryIndex(kind) => {
+                format!("{kind} for every index value").fmt(f)
             }
             InvalidSelectKind::OutOfDimension { .. } => "out of dimension".fmt(f),
             InvalidSelectKind::SelectAfterRange => "select after range is not allowed".fmt(f),
@@ -5441,12 +5579,14 @@ impl fmt::Display for InvalidForStepKind {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvalidTestKind {
     NoTopModuleCocotb,
+    TestWithTestbench,
 }
 
 impl fmt::Display for InvalidTestKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InvalidTestKind::NoTopModuleCocotb => "`cocotb` test requires top module name at the second argument of `#[test]` attribute".fmt(f),
+            InvalidTestKind::TestWithTestbench => "`#[test]` and `#[testbench]` can't be applied to the same module".fmt(f),
         }
     }
 }
@@ -5476,6 +5616,12 @@ pub enum MismatchAssignmentKind {
     /// The unpacked dimensions disagree, which no SystemVerilog tool accepts
     /// and which the simulator reports for itself when it reaches one.
     ArrayShape,
+    /// A port connection of another width, which is truncated or extended.
+    PortWidth {
+        port: usize,
+        connection: usize,
+        truncated: bool,
+    },
 }
 
 impl fmt::Display for MismatchAssignmentKind {
@@ -5484,6 +5630,17 @@ impl fmt::Display for MismatchAssignmentKind {
             MismatchAssignmentKind::Normal => "".fmt(f),
             MismatchAssignmentKind::ArrayShape => {
                 "the unpacked dimensions disagree; give both sides the same ones".fmt(f)
+            }
+            MismatchAssignmentKind::PortWidth {
+                port,
+                connection,
+                truncated,
+            } => {
+                let effect = if *truncated { "truncated" } else { "extended" };
+                write!(
+                    f,
+                    "the port is {port} bits wide but the connection is {connection} bits, so it is {effect}; connect a value of the port's width, or cast it with `as`"
+                )
             }
         }
     }
@@ -5579,5 +5736,38 @@ impl fmt::Display for UnevaluableValueKind {
                 write!(f, "{name} argument")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordered_context_tests {
+    use super::*;
+    use miette::SourceCode;
+    use std::path::Path;
+    use veryl_parser::resource_table;
+    use veryl_parser::text_table::{self, TextInfo};
+    use veryl_parser::veryl_token::{Token, TokenSource};
+
+    #[test]
+    fn labels_on_one_line_share_a_source_excerpt() {
+        let text = "before\na = b; b = c;\nafter\n";
+        let path = resource_table::insert_path(Path::new("shared_excerpt.veryl"));
+        let text_id = text_table::set_current_text(TextInfo {
+            text: text.into(),
+            path,
+        });
+        let source = TokenSource::File {
+            path,
+            text: text_id,
+        };
+        let primary = TokenRange::from(Token::new("before", 1, 1, 6, 0, source));
+        let first = TokenRange::from(Token::new("a = b;", 2, 1, 6, 7, source));
+        let second = TokenRange::from(Token::new("b = c;", 2, 8, 6, 14, source));
+
+        let (input, spans) = source_with_ordered_context(&primary, &[first, second]);
+
+        assert_eq!(input.sources.len(), 2);
+        assert_eq!(input.read_span(&spans[0], 0, 0).unwrap().data(), b"a = b;");
+        assert_eq!(input.read_span(&spans[1], 0, 0).unwrap().data(), b"b = c;");
     }
 }

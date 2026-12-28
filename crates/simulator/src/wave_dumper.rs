@@ -1,8 +1,11 @@
-use crate::ir::{ModuleVariables, Value, read_native_value};
+use crate::HashMap;
+use crate::ir::{ModuleVariables, Value, Variable, read_native_value};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use vcd::{self, SimulationCommand, TimescaleUnit};
+use veryl_metadata::WaveFormTimescale;
+use veryl_parser::resource_table::StrId;
 
 /// Write adapter backed by a shared `Vec<u8>`, used in tests to capture VCD output.
 pub struct SharedVec(pub Arc<Mutex<Vec<u8>>>);
@@ -65,6 +68,10 @@ pub struct WaveDumper {
     marks: Vec<u32>,
     /// `DIRECT_WRITES` as of the last step.
     direct_writes: u64,
+    /// Waveform time units per simulator time step.
+    time_multiplier: u64,
+    /// Power of ten of the waveform time unit, e.g. -9 for 1ns.
+    timescale_exponent: i8,
 }
 
 /// A stretch of storage holding the variables of one arena.  A step decides
@@ -244,7 +251,14 @@ enum FstState {
 
 impl WaveDumper {
     pub fn new_vcd(io: Box<dyn Write + Send>) -> Self {
+        Self::new_vcd_with_timescale(io, WaveFormTimescale::default())
+    }
+
+    pub fn new_vcd_with_timescale(io: Box<dyn Write + Send>, timescale: WaveFormTimescale) -> Self {
+        let (time_multiplier, timescale_exponent) = timescale.normalized();
         WaveDumper {
+            time_multiplier,
+            timescale_exponent,
             kind: WaveDumperKind::Vcd(VcdDumper {
                 writer: vcd::Writer::new(io),
                 line: Vec::with_capacity(LINE_BUF_CAPACITY),
@@ -260,15 +274,22 @@ impl WaveDumper {
     }
 
     pub fn new_fst(path: &str) -> Self {
+        Self::new_fst_with_timescale(path, WaveFormTimescale::default())
+    }
+
+    pub fn new_fst_with_timescale(path: &str, timescale: WaveFormTimescale) -> Self {
+        let (time_multiplier, timescale_exponent) = timescale.normalized();
         let info = fst_writer::FstInfo {
             start_time: 0,
-            timescale_exponent: -6, // 1us
+            timescale_exponent,
             version: "Veryl Simulator".to_string(),
             date: String::new(),
             file_type: fst_writer::FstFileType::Verilog,
         };
         let header = fst_writer::open_fst(path, &info).expect("failed to create FST file");
         WaveDumper {
+            time_multiplier,
+            timescale_exponent,
             shadow: Vec::new(),
             regions: Vec::new(),
             order: Vec::new(),
@@ -312,7 +333,20 @@ impl WaveDumper {
     pub fn timescale(&mut self) {
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
-                v.writer.timescale(1, TimescaleUnit::US).unwrap();
+                // VCD spells a timescale as 1, 10 or 100 of a unit, the units
+                // being a thousand apart.
+                let exp = self.timescale_exponent;
+                let unit_exp = exp - exp.rem_euclid(3);
+                let magnitude = 10u32.pow(exp.rem_euclid(3) as u32);
+                let unit = match unit_exp {
+                    0 => TimescaleUnit::S,
+                    -3 => TimescaleUnit::MS,
+                    -6 => TimescaleUnit::US,
+                    -9 => TimescaleUnit::NS,
+                    -12 => TimescaleUnit::PS,
+                    _ => TimescaleUnit::FS,
+                };
+                v.writer.timescale(magnitude, unit).unwrap();
             }
             WaveDumperKind::Fst(_) => {
                 // Already set in FstInfo during construction
@@ -321,15 +355,23 @@ impl WaveDumper {
     }
 
     pub fn add_module(&mut self, name: &str) {
+        self.add_scope(
+            name,
+            vcd::ScopeType::Module,
+            fst_writer::FstScopeType::Module,
+        );
+    }
+
+    fn add_scope(&mut self, name: &str, vcd: vcd::ScopeType, fst: fst_writer::FstScopeType) {
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
-                v.writer.add_module(name).unwrap();
+                v.writer.scope_def(vcd, name).unwrap();
             }
             WaveDumperKind::Fst(f) => match &mut f.state {
                 FstState::Header(h) => {
-                    h.scope(name, "", fst_writer::FstScopeType::Module).unwrap();
+                    h.scope(name, "", fst).unwrap();
                 }
-                _ => panic!("FST: add_module called after header finished"),
+                _ => panic!("FST: add_scope called after header finished"),
             },
         }
     }
@@ -355,6 +397,29 @@ impl WaveDumper {
                 }
                 _ => panic!("FST: add_wire called after header finished"),
             },
+        }
+    }
+
+    /// How a runtime `string` (a `string_pool` handle) is dumped: VCD writes
+    /// its text as a string value; FST, which has no string values, writes
+    /// the bytes of its text at their known width and leaves out one whose
+    /// length is not known before the simulation starts.
+    fn add_string(&mut self, bytes: Option<usize>, name: &str) -> Option<(VarHandle, DumpForm)> {
+        match &mut self.kind {
+            WaveDumperKind::Vcd(v) => {
+                let code = v
+                    .writer
+                    .add_var(vcd::VarType::String, 1, name, None)
+                    .unwrap();
+                Some((VarHandle::Vcd(VcdId::new(code)), DumpForm::Text))
+            }
+            WaveDumperKind::Fst(_) => {
+                let bytes = bytes?;
+                Some((
+                    self.add_wire(bytes as u32, name),
+                    DumpForm::StringBytes(bytes),
+                ))
+            }
         }
     }
 
@@ -413,6 +478,7 @@ impl WaveDumper {
     }
 
     pub fn timestamp(&mut self, time: u64) {
+        let time = time.saturating_mul(self.time_multiplier);
         match &mut self.kind {
             WaveDumperKind::Vcd(v) => {
                 v.writer.timestamp(time).unwrap();
@@ -433,8 +499,29 @@ impl WaveDumper {
     pub fn setup_module(&mut self, module_vars: &ModuleVariables, dump_vars: &mut Vec<DumpVar>) {
         self.add_module(&sanitize_wave_name(&module_vars.name.to_string()));
 
+        let mut scope = WaveScope::default();
         for x in module_vars.variables.values() {
-            let name = sanitize_wave_name(&x.path.to_string());
+            if x.nodump {
+                continue;
+            }
+            if let Some((name, path)) = x.path.0.split_last() {
+                scope.descend(path).variables.push((*name, x));
+            }
+        }
+        // A `#[nodump]` instance takes its whole scope out, so a large
+        // simulation-only model costs neither dump time nor file size.
+        for x in module_vars.dumped_children() {
+            let path = x.hierarchy.clone();
+            scope.descend(&path).instances.push(x);
+        }
+        self.setup_scope(scope, dump_vars);
+
+        self.upscope();
+    }
+
+    fn setup_scope(&mut self, scope: WaveScope, dump_vars: &mut Vec<DumpVar>) {
+        for (name, x) in scope.variables {
+            let name = sanitize_wave_name(&name.to_string());
             let width = x.width as u32;
             // One pointer per array element (scalar = one). Dump a `name[i]`
             // wire per element, not just element [0].
@@ -445,21 +532,37 @@ impl WaveDumper {
                 } else {
                     name.clone()
                 };
-                let handle = self.add_wire(width, &elem_name);
+                let (handle, form) = if x.r#type.is_string() {
+                    match self.add_string(x.string_width, &elem_name) {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                } else {
+                    (self.add_wire(width, &elem_name), DumpForm::Bits)
+                };
                 dump_vars.push(DumpVar {
                     handle,
                     ptr,
                     native_bytes: x.native_bytes,
                     width: x.width,
+                    form,
                 });
             }
         }
 
-        for child in &module_vars.children {
-            self.setup_module(child, dump_vars);
+        for (name, scope) in scope.scopes {
+            self.add_scope(
+                &sanitize_wave_name(&name.to_string()),
+                vcd::ScopeType::Begin,
+                fst_writer::FstScopeType::Begin,
+            );
+            self.setup_scope(scope, dump_vars);
+            self.upscope();
         }
 
-        self.upscope();
+        for child in scope.instances {
+            self.setup_module(&child, dump_vars);
+        }
     }
 
     /// Name the FF arena the write log addresses; the gate applies to the
@@ -669,6 +772,31 @@ impl Drop for FstDumper {
     }
 }
 
+/// The contents of one scope inside a module.  The leading segments of a path
+/// name the generate blocks, the interface instance or the function enclosing
+/// it, each a scope of its own.
+#[derive(Default)]
+struct WaveScope<'a> {
+    variables: Vec<(StrId, &'a Variable)>,
+    scopes: Vec<(StrId, WaveScope<'a>)>,
+    /// Positions in `scopes`.
+    index: HashMap<StrId, usize>,
+    instances: Vec<ModuleVariables>,
+}
+
+impl WaveScope<'_> {
+    fn descend(&mut self, path: &[StrId]) -> &mut Self {
+        let Some((name, path)) = path.split_first() else {
+            return self;
+        };
+        let i = *self.index.entry(*name).or_insert_with(|| {
+            self.scopes.push((*name, WaveScope::default()));
+            self.scopes.len() - 1
+        });
+        self.scopes[i].1.descend(path)
+    }
+}
+
 fn sanitize_wave_name(name: &str) -> String {
     name.replace("::<", "_").replace(">", "").replace("::", "_")
 }
@@ -692,6 +820,30 @@ fn emit_if_moved(
     // SAFETY: `ptr` is the variable's storage, valid for its native span.
     let cur = unsafe { std::slice::from_raw_parts(entry.ptr, span) };
     if !force && held(&old[lo..lo + span], cur) {
+        return;
+    }
+    if entry.form != DumpForm::Bits {
+        // SAFETY: as above.
+        let handle =
+            unsafe { read_native_value(entry.ptr, nb, use_4state, entry.width as u32, false) }
+                .payload_u64();
+        match (kind, entry.form) {
+            (WaveDumperKind::Vcd(v), DumpForm::Text) => {
+                let VarHandle::Vcd(id) = &entry.handle else {
+                    panic!("VCD dumper received non-VCD handle");
+                };
+                v.line.push(b's');
+                escape_vcd_string(&crate::string_pool::bytes(handle), &mut v.line);
+                v.line.push(b' ');
+                v.line.extend_from_slice(id.as_bytes());
+                v.line.push(b'\n');
+            }
+            (fst, DumpForm::StringBytes(bytes)) => {
+                let value = crate::string_pool::to_value(handle, bytes);
+                fst.change_vector(entry.handle, &value);
+            }
+            _ => unreachable!("string dump form does not match the dumper"),
+        }
         return;
     }
     match kind {
@@ -850,7 +1002,43 @@ pub struct DumpVar {
     pub ptr: *const u8,
     pub native_bytes: usize,
     pub width: usize,
+    pub form: DumpForm,
+}
+
+/// What a dumped variable's storage holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpForm {
+    /// Its bits.
+    Bits,
+    /// A `string_pool` handle, dumped as a VCD string value.
+    Text,
+    /// A `string_pool` handle, dumped as the bytes of its text at this width.
+    StringBytes(usize),
+}
+
+/// A VCD string value is one whitespace-free token, so whitespace, `\` and
+/// other unprintable bytes are written as `\xHH`. An empty text is written
+/// as nothing.
+fn escape_vcd_string(bytes: &[u8], out: &mut Vec<u8>) {
+    for &b in bytes {
+        if b.is_ascii_graphic() && b != b'\\' {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
+        }
+    }
 }
 
 // SAFETY: Same as Statement — see statement.rs.
 unsafe impl Send for DumpVar {}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_wave_name;
+
+    #[test]
+    fn sanitize_wave_name_strips_generic_and_scope_tokens() {
+        assert_eq!(sanitize_wave_name("Add1::<32>"), "Add1_32");
+        assert_eq!(sanitize_wave_name("Pkg::Sub::<8, 4>"), "Pkg_Sub_8, 4");
+    }
+}

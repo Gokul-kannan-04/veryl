@@ -292,6 +292,171 @@ endmodule
 }
 
 #[test]
+fn struct_clock_reset_prefix_suffix() {
+    let code = r#"package PackageA {
+    struct Clocks {
+        clk_a: clock,
+        clk_b: clock,
+    }
+    struct Resets {
+        rst_a: reset,
+        rst_b: reset,
+    }
+    type ResetsAlias = Resets;
+    struct NestedResets {
+        rsts: Resets,
+    }
+}
+module ModuleA (
+    i_clks: input  PackageA::Clocks     ,
+    i_rsts: input  PackageA::ResetsAlias,
+    o_rsts: output PackageA::NestedResets,
+) {
+    var clks: PackageA::Clocks;
+    var rsts: PackageA::Resets;
+    assign clks = i_clks;
+    assign rsts = i_rsts;
+    assign o_rsts.rsts = rsts;
+
+    var _a: logic;
+    always_ff (clks.clk_a, rsts.rst_a) {
+        if_reset {
+            _a = 0;
+        } else {
+            _a = 1;
+        }
+    }
+
+    var _b: logic;
+    always_ff (i_clks.clk_b, o_rsts.rsts.rst_b) {
+        if_reset {
+            _b = 0;
+        } else {
+            _b = 1;
+        }
+    }
+
+    inst u: ModuleB (
+        i_clks,
+        i_rsts: rsts,
+    );
+}
+module ModuleB (
+    i_clks: input PackageA::Clocks,
+    i_rsts: input PackageA::Resets,
+) {}
+"#;
+
+    let expect = r#"package prj_PackageA;
+    typedef struct packed {
+        logic clk_a;
+        logic clk_b;
+    } Clocks;
+    typedef struct packed {
+        logic rst_a;
+        logic rst_b;
+    } Resets;
+    typedef Resets ResetsAlias;
+    typedef struct packed {
+        Resets rsts;
+    } NestedResets;
+endpackage
+module prj_ModuleA (
+    input  var prj_PackageA::Clocks       i_clks_p,
+    input  var prj_PackageA::ResetsAlias  i_rsts_x,
+    output var prj_PackageA::NestedResets o_rsts_x
+);
+    prj_PackageA::Clocks clks_p       ;
+    prj_PackageA::Resets rsts_x       ;
+    always_comb clks_p        = i_clks_p;
+    always_comb rsts_x        = i_rsts_x;
+    always_comb o_rsts_x.rsts = rsts_x;
+
+    logic _a;
+    always_ff @ (posedge clks_p.clk_a, negedge rsts_x.rst_a) begin
+        if (!rsts_x.rst_a) begin
+            _a <= 0;
+        end else begin
+            _a <= 1;
+        end
+    end
+
+    logic _b;
+    always_ff @ (posedge i_clks_p.clk_b, negedge o_rsts_x.rsts.rst_b) begin
+        if (!o_rsts_x.rsts.rst_b) begin
+            _b <= 0;
+        end else begin
+            _b <= 1;
+        end
+    end
+
+    prj_ModuleB u (
+        .i_clks_p (i_clks_p),
+        .i_rsts_x (rsts_x  )
+    );
+endmodule
+module prj_ModuleB (
+    input var prj_PackageA::Clocks i_clks_p,
+    input var prj_PackageA::Resets i_rsts_x
+);
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata.build.clock_posedge_suffix = Some("_p".to_string());
+    metadata.build.reset_low_suffix = Some("_x".to_string());
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn reset_array_element_prefix_suffix() {
+    let code = r#"module ModuleA (
+    i_clk: input clock   ,
+    i_rst: input reset[2],
+) {
+    var _a: logic;
+    always_ff (i_clk, i_rst[1]) {
+        if_reset {
+            _a = 0;
+        } else {
+            _a = 1;
+        }
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA (
+    input var logic i_clk_p    ,
+    input var logic i_rst_x [2]
+);
+    logic _a;
+    always_ff @ (posedge i_clk_p, negedge i_rst_x[1]) begin
+        if (!i_rst_x[1]) begin
+            _a <= 0;
+        end else begin
+            _a <= 1;
+        end
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let mut metadata = Metadata::create_default("prj").unwrap();
+    metadata.build.clock_posedge_suffix = Some("_p".to_string());
+    metadata.build.reset_low_suffix = Some("_x".to_string());
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn omit_prject_prefix() {
     let code = r#"module ModuleA {
     inst u: InterfaceB::<10>;
@@ -1392,6 +1557,69 @@ endmodule
 
     println!("ret\n{}exp\n{}", ret, expect);
     assert_eq!(ret, expect);
+
+    // The package's generic arguments left to their defaults
+    let code = r#"
+proto module ProtoModuleA;
+module ModuleA for ProtoModuleA {
+}
+module ModuleB for ProtoModuleA {
+}
+proto package ProtoPkgA {
+    alias module InstModule: ProtoModuleA;
+}
+package PkgA::<M: ProtoModuleA = ModuleA> for ProtoPkgA {
+    alias module InstModule = M;
+}
+package PkgB::<M: ProtoModuleA, N: ProtoModuleA = ModuleA> for ProtoPkgA {
+    alias module InstModule = N;
+}
+module ModuleC::<PKG: ProtoPkgA> {
+    inst u: PKG::InstModule;
+}
+module ModuleD {
+    inst u0: ModuleC::<PkgA::<>>;
+    inst u1: ModuleC::<PkgB::<ModuleB>>;
+    inst u2: PkgA::<>::InstModule;
+}
+"#;
+
+    let expect = r#"
+
+module prj_ModuleA;
+endmodule
+module prj_ModuleB;
+endmodule
+
+
+package prj___PkgA__ModuleA;
+
+
+endpackage
+package prj___PkgB__ModuleB__ModuleA;
+
+
+endpackage
+module prj___ModuleC__PkgA;
+    prj_ModuleA u ();
+endmodule
+module prj___ModuleC____PkgB__ModuleB;
+    prj_ModuleA u ();
+endmodule
+module prj_ModuleD;
+    prj___ModuleC__PkgA            u0 ();
+    prj___ModuleC____PkgB__ModuleB u1 ();
+    prj_ModuleA                    u2 ();
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
 }
 
 #[test]
@@ -2432,6 +2660,216 @@ module prj_ModuleB (
         .i_a (i_a),
         .o_y (o_b)
     );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_in_generic_module() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+module ModuleA::<PKG: ProtoPkg> (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + PKG::W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+    assign o_y = FuncB::<8>(i_a);
+}
+module ModuleB (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+) {
+    inst u_a: ModuleA::<PkgA> (i_a, o_y: o_a);
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+module prj___ModuleA__PkgA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgA::W;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+    always_comb o_y = __FuncB__8(i_a);
+endmodule
+module prj_ModuleB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a
+);
+    prj___ModuleA__PkgA u_a (
+        .i_a (i_a),
+        .o_y (o_a)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_three_deep_in_generic_module() {
+    let code = r#"
+proto package ProtoPkg {
+    const W: u32;
+}
+package PkgA for ProtoPkg {
+    const W: u32 = 4;
+}
+module ModuleA::<PKG: ProtoPkg> (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + PKG::W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+    function FuncC::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncB::<N>(a) | a;
+    }
+    assign o_y = FuncC::<8>(i_a);
+}
+module ModuleB (
+    i_a: input  logic<8>,
+    o_a: output logic<8>,
+) {
+    inst u_a: ModuleA::<PkgA> (i_a, o_y: o_a);
+}
+"#;
+
+    let expect = r#"
+
+package prj_PkgA;
+    localparam int unsigned W = 4;
+endpackage
+module prj___ModuleA__PkgA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + prj_PkgA::W;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+    function automatic logic [8-1:0] __FuncC__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncB__8(a) | a;
+    endfunction
+    always_comb o_y = __FuncC__8(i_a);
+endmodule
+module prj_ModuleB (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_a
+);
+    prj___ModuleA__PkgA u_a (
+        .i_a (i_a),
+        .o_y (o_a)
+    );
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}\nexp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
+fn nested_generic_function_in_generic_package() {
+    let code = r#"
+package PkgA::<W: u32> {
+    function FuncA::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return a + W;
+    }
+    function FuncB::<N: u32> (
+        a: input logic<N>,
+    ) -> logic<N> {
+        return FuncA::<N>(a) ^ a;
+    }
+}
+module ModuleA (
+    i_a: input  logic<8>,
+    o_y: output logic<8>,
+) {
+    assign o_y = PkgA::<3>::FuncB::<8>(i_a);
+}
+"#;
+
+    let expect = r#"package prj___PkgA__3;
+    function automatic logic [8-1:0] __FuncA__8(
+        input var logic [8-1:0] a
+    ) ;
+        return a + 3;
+    endfunction
+    function automatic logic [8-1:0] __FuncB__8(
+        input var logic [8-1:0] a
+    ) ;
+        return __FuncA__8(a) ^ a;
+    endfunction
+endpackage
+module prj_ModuleA (
+    input  var logic [8-1:0] i_a,
+    output var logic [8-1:0] o_y
+);
+    always_comb o_y = prj___PkgA__3::__FuncB__8(i_a);
 endmodule
 //# sourceMappingURL=test.sv.map
 "#;
@@ -4778,6 +5216,291 @@ module M {
 }
 
 #[test]
+fn copied_global_function_qualifies_arguments_invisible_from_caller() {
+    // Both projects have `cfg_pkg`. The one named in a function of `dep` is
+    // not visible from `M`, which the function is copied into.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+    type data_t = logic<8>;
+}
+pub function inner::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+    var t: T;
+    t = x as T;
+    return t + W;
+}
+pub function relay::<W: u32, T: type> (x: input logic<32>) -> logic<32> {
+    return inner::<W, T>(x);
+}
+pub function plain (x: input logic<32>) -> logic<32> {
+    return inner::<cfg_pkg::W, cfg_pkg::data_t>(x);
+}
+pub function plain_relay (x: input logic<32>) -> logic<32> {
+    return relay::<cfg_pkg::W, cfg_pkg::data_t>(x);
+}
+"#;
+    let root = |a: &str, b: &str| {
+        format!(
+            r#"
+package cfg_pkg {{
+    const W: u32 = 4;
+    type data_t = logic<4>;
+}}
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {{
+    assign a = dep::{a}::<cfg_pkg::W, cfg_pkg::data_t>(x);
+    assign b = dep::{b}(x);
+}}
+"#
+        )
+    };
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let local = "cfg_pkg_W__cfg_pkg_data_t";
+    let foreign = "dep_cfg_pkg_W__dep_cfg_pkg_data_t";
+
+    for (a, b) in [("inner", "plain"), ("relay", "plain_relay")] {
+        let ret = emit_projects(&metadata, &[("dep", dependency), ("root", &root(a, b))]);
+        assert!(
+            ret.contains(&format!("always_comb a = dep___{a}__{local}(x);")),
+            "{ret}"
+        );
+        assert!(
+            ret.contains(&format!("return dep___{a}__{foreign}(x);")),
+            "{ret}"
+        );
+        for (args, package) in [(local, "root_cfg_pkg"), (foreign, "dep_cfg_pkg")] {
+            let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+            assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+            let body = ret.split(&head).nth(1).unwrap();
+            let body = body.split("endfunction").next().unwrap();
+            assert!(body.contains(&format!("{package}::data_t t;")), "{ret}");
+            assert!(body.contains(&format!("return t + {package}::W;")), "{ret}");
+            if a == "relay" {
+                let head = format!("function automatic logic [32-1:0] dep___relay__{args}(");
+                assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+                let body = ret.split(&head).nth(1).unwrap();
+                let body = body.split("endfunction").next().unwrap();
+                assert!(
+                    body.contains(&format!("return dep___inner__{args}(x);")),
+                    "{ret}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn copied_global_function_keeps_arguments_visible_from_caller() {
+    // https://github.com/veryl-lang/veryl/issues/3885
+    let dependency = r#"
+pub function inner::<N: p32, T: type> (sel: input logic<N>, data: input T) -> T {
+    return if sel[0] ? data : 0 as T;
+}
+pub function outer::<N: p32, T: type> (sel: input logic<N>, data: input T) -> T {
+    return inner::<N, T>(sel, data);
+}
+"#;
+    let root = r#"
+package repro_pkg {
+    type data_t = logic<8>;
+}
+module M (
+    sel : input  logic<4>         ,
+    data: input  repro_pkg::data_t,
+    o   : output repro_pkg::data_t,
+) {
+    assign o = dep::outer::<4, repro_pkg::data_t>(sel, data);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    for expect in [
+        "always_comb o = dep___outer__4__repro_pkg_data_t(sel, data);",
+        "return dep___inner__4__repro_pkg_data_t(sel, data);",
+        "dep___outer__4__repro_pkg_data_t(\n",
+        "dep___inner__4__repro_pkg_data_t(\n",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+
+    // The functions are copied into the package declaring `W`.
+    let code = r#"
+function inner::<W: u32> (x: input logic<W>) -> logic<W> {
+    return x;
+}
+function outer::<W: u32> (x: input logic<W>) -> logic<W> {
+    return inner::<W>(x);
+}
+package Pkg::<N: u32> {
+    const W: u32 = N;
+    function func (x: input logic<W>) -> logic<W> {
+        return outer::<W>(x);
+    }
+}
+module M (
+    x: input  logic<4>,
+    o: output logic<4>,
+) {
+    assign o = Pkg::<4>::func(x);
+}
+"#;
+
+    let ret = emit_with_default(code);
+    for expect in [
+        "return __outer__W(x);",
+        "return __inner__W(x);",
+        "function automatic logic [W-1:0] __outer__W(",
+        "function automatic logic [W-1:0] __inner__W(",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+}
+
+#[test]
+fn copied_global_function_fills_default_arguments() {
+    // `relay` leaves `T` of `inner` to its default, which names `cfg_pkg` of
+    // `dep`, not the one visible from `M`.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+    type data_t = logic<8>;
+}
+pub function inner::<W: u32, T: type = cfg_pkg::data_t> (x: input logic<32>) -> logic<32> {
+    var t: T;
+    t = x as T;
+    return t + W;
+}
+pub function relay::<W: u32 = cfg_pkg::W> (x: input logic<32>) -> logic<32> {
+    return inner::<W>(x);
+}
+"#;
+    let root = r#"
+package cfg_pkg {
+    const W: u32 = 4;
+    type data_t = logic<4>;
+}
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {
+    assign a = dep::relay::<>(x);
+    assign b = dep::relay::<cfg_pkg::W>(x);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    for expect in [
+        "always_comb a = dep___relay__dep_cfg_pkg_W(x);",
+        "always_comb b = dep___relay__cfg_pkg_W(x);",
+        "return dep___inner__dep_cfg_pkg_W__dep_cfg_pkg_data_t(x);",
+        "return dep___inner__cfg_pkg_W__dep_cfg_pkg_data_t(x);",
+    ] {
+        assert!(ret.contains(expect), "{expect}\n{ret}");
+    }
+    for (args, package) in [
+        ("dep_cfg_pkg_W__dep_cfg_pkg_data_t", "dep_cfg_pkg"),
+        ("cfg_pkg_W__dep_cfg_pkg_data_t", "root_cfg_pkg"),
+    ] {
+        let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+        assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+        let body = ret.split(&head).nth(1).unwrap();
+        let body = body.split("endfunction").next().unwrap();
+        assert!(body.contains("dep_cfg_pkg::data_t t;"), "{ret}");
+        assert!(body.contains(&format!("return t + {package}::W;")), "{ret}");
+    }
+}
+
+#[test]
+fn copied_global_function_expands_alias_argument() {
+    // `AP` of `dep` names `cfg_pkg` of `dep`, not the one visible from `M`.
+    let dependency = r#"
+pub package cfg_pkg {
+    const W: u32 = 8;
+}
+pub alias package AP = cfg_pkg;
+pub function inner::<W: u32> (x: input logic<32>) -> logic<32> {
+    return x + W;
+}
+pub function relay::<W: u32> (x: input logic<32>) -> logic<32> {
+    return inner::<W>(x);
+}
+pub function plain (x: input logic<32>) -> logic<32> {
+    return relay::<AP::W>(x);
+}
+"#;
+    let root = r#"
+package cfg_pkg {
+    const W: u32 = 4;
+}
+alias package AP = cfg_pkg;
+module M (
+    x: input  logic<32>,
+    a: output logic<32>,
+    b: output logic<32>,
+) {
+    assign a = dep::plain(x);
+    assign b = dep::relay::<AP::W>(x);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    assert!(
+        ret.contains("always_comb b = dep___relay__cfg_pkg_W(x);"),
+        "{ret}"
+    );
+    assert!(
+        ret.contains("return dep___relay__dep_cfg_pkg_W(x);"),
+        "{ret}"
+    );
+    for (args, package) in [
+        ("cfg_pkg_W", "root_cfg_pkg"),
+        ("dep_cfg_pkg_W", "dep_cfg_pkg"),
+    ] {
+        let head = format!("function automatic logic [32-1:0] dep___inner__{args}(");
+        assert_eq!(ret.matches(&head).count(), 1, "{head}\n{ret}");
+        let body = ret.split(&head).nth(1).unwrap();
+        let body = body.split("endfunction").next().unwrap();
+        assert!(body.contains(&format!("return x + {package}::W;")), "{ret}");
+    }
+}
+
+#[test]
+fn global_function_calls_with_inferred_arguments() {
+    let code = r#"
+function inner::<W: u32 = 8> (x: input logic<W>) -> logic<W> {
+    return x;
+}
+function relay (y: input logic<4>) -> logic<4> {
+    return inner(y);
+}
+module M (
+    y: input  logic<4>,
+    o: output logic<4>,
+) {
+    assign o = relay(y);
+}
+"#;
+
+    let ret = emit_with_default(code);
+    assert!(ret.contains("return __inner__4(y);"), "{ret}");
+    assert_eq!(
+        ret.matches("function automatic logic [4-1:0] __inner__4(")
+            .count(),
+        1,
+        "{ret}"
+    );
+    assert!(!ret.contains("__inner__8"), "{ret}");
+}
+
+#[test]
 fn regression_cast_to_positive_type_balanced_parens() {
     // `as p8/p16/p32/p64` must emit balanced parentheses (previously the
     // closing `))` was missing, producing invalid SystemVerilog).
@@ -4893,6 +5616,93 @@ fn msb_on_struct_array_uses_the_unpacked_dimension() {
         ret.contains("b[($size(b, 1) - 1)].a"),
         "msb on a struct array must use the unpacked dimension:\n{ret}"
     );
+}
+
+#[test]
+fn width_on_named_type_as_a_value() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module M #(
+    param W: u32  = 3       ,
+    param P: type = logic<8>,
+    const Q: type = P<4>    ,
+    const R: type = Q<W, 2> ,
+) (
+    q: input Q,
+    r: input R,
+) {}
+"#;
+
+    let ret = emit(&metadata, code);
+    assert!(ret.contains("type         Q = P [4-1:0]"), "{ret}");
+    assert!(ret.contains("type         R = Q [W-1:0][2-1:0]"), "{ret}");
+}
+
+#[test]
+fn msb_dimension_through_a_named_type() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module M #(
+    const P: type = logic<8>,
+    const Q: type = P<4>,
+    const R: type = S,
+) (
+    p: input P,
+    q: input Q,
+    r: input R [2],
+) {
+    struct S {
+        a: logic<8>,
+        b: logic<4>,
+    }
+    enum E: logic<3> {
+        X,
+        Y,
+    }
+    type T = logic<8>;
+    type U = T<4>;
+    var t: T<4>;
+    var u: U [5];
+    var s: S [2];
+    var e: E [2];
+    always_comb {
+        t = '0;
+        u = '{default: '0};
+        s = '{default: '0};
+        e = '{default: E::X};
+    }
+    let _p0: logic = p[msb];
+    let _q0: P     = q[msb];
+    let _q1: logic = q[0][msb];
+    let _r0: R     = r[msb];
+    let _r1: logic = r[0][msb];
+    let _t0: T     = t[msb];
+    let _t1: logic = t[0][msb];
+    let _u0: U     = u[msb];
+    let _u1: T     = u[0][msb];
+    let _u2: logic = u[0][0][msb];
+    let _s1: logic = s[0][msb];
+    let _e1: logic = e[0][msb];
+}
+"#;
+
+    let ret = emit(&metadata, code);
+    for expected in [
+        "p[($size(p, 1) - 1)]",
+        "q[($size(q, 1) - 1)]",
+        "q[0][($size(q, 2) - 1)]",
+        "r[($size(r, 1) - 1)]",
+        "r[0][($bits(r[0]) - 1)]",
+        "t[($size(t, 1) - 1)]",
+        "t[0][($size(t, 2) - 1)]",
+        "u[($size(u, 1) - 1)]",
+        "u[0][($size(u, 2) - 1)]",
+        "u[0][0][($size(u, 3) - 1)]",
+        "s[0][($bits(s[0]) - 1)]",
+        "e[0][($bits(e[0]) - 1)]",
+    ] {
+        assert!(ret.contains(expected), "{expected} is missing:\n{ret}");
+    }
 }
 
 #[test]
@@ -6435,6 +7245,56 @@ endmodule
 }
 
 #[test]
+fn unlabeled_else_generate_takes_if_label() {
+    // A block nested in an earlier branch must not lend its label to a later
+    // unlabeled branch; only an explicit label overrides the `if` label.
+    let code = r#"module ModuleA #(
+    param P: u32 = 0,
+) {
+    if P == 0 :g /* label */ {
+        for i in 0..1 :g_for {
+            let _a: logic = i;
+        }
+    } else if P == 1 {
+        :g_named {
+            let _b: logic = 1;
+        }
+    } else if P == 2 :g_override {
+        let _c: logic = 1;
+    } else {
+        let _d: logic = 1;
+    }
+}
+"#;
+
+    let expect = r#"module prj_ModuleA #(
+    parameter int unsigned P = 0
+);
+    if (P == 0) begin :g /* label */
+        for (genvar i = 0; i < 1; i++) begin :g_for
+            logic _a; always_comb _a = i;
+        end
+    end else if (P == 1) begin :g
+        if (1) begin :g_named
+            logic _b; always_comb _b = 1;
+        end
+    end else if (P == 2) begin :g_override
+        logic _c; always_comb _c = 1;
+    end else begin :g
+        logic _d; always_comb _d = 1;
+    end
+endmodule
+//# sourceMappingURL=test.sv.map
+"#;
+
+    let metadata = Metadata::create_default("prj").unwrap();
+    let ret = emit(&metadata, code);
+
+    println!("ret\n{}exp\n{}", ret, expect);
+    assert_eq!(ret, expect);
+}
+
+#[test]
 fn generate_block_label_and_leading_comment() {
     // A label written on an earlier line must not widen the gap below it.
     let code = r#"module ModuleA {
@@ -7397,4 +8257,70 @@ endmodule
 
     println!("ret\n{}exp\n{}", ret, expect);
     assert_eq!(ret, expect);
+}
+
+#[test]
+fn testbench_module_is_not_emitted() {
+    let metadata = Metadata::create_default("prj").unwrap();
+
+    let code = r#"module ModuleTop (
+    o_cnt: output logic<8>,
+) {
+    assign o_cnt = 0;
+}
+
+#[testbench]
+module ModuleTb (
+    o_cnt: output logic<8>,
+) {
+    inst clk: $tb::clock_gen;
+    var cnt: logic<8>;
+    always_ff (clk) {
+        cnt = cnt + 1;
+    }
+    assign o_cnt = cnt;
+    initial {
+        clk.next(5);
+    }
+}
+"#;
+
+    let ret = emit(&metadata, code);
+
+    assert!(ret.contains("module prj_ModuleTop"));
+    assert!(!ret.contains("module prj_ModuleTb"));
+    assert!(!ret.contains("clock_gen"));
+}
+
+#[test]
+fn other_project_generic_default_argument() {
+    let dependency = r#"pub package lib_pkg {
+    const WIDTH: u32 = 8;
+}
+pub module gen_module::<W: u32 = lib_pkg::WIDTH> (
+    o: output logic<W>,
+) {
+    assign o = 0;
+}
+"#;
+    // `lib_pkg` of the referring project is not what the default value names.
+    let root = r#"package lib_pkg {
+    const WIDTH: u32 = 4;
+}
+module Top (
+    a: output logic<8>,
+    b: output logic<8>,
+) {
+    inst u0: dep::gen_module::<> (o: a);
+    inst u1: dep::gen_module::<dep::lib_pkg::WIDTH> (o: b);
+}
+"#;
+
+    let metadata = Metadata::create_default("root").unwrap();
+    let ret = emit_projects(&metadata, &[("dep", dependency), ("root", root)]);
+    let name = |inst: &str| {
+        let line = ret.lines().find(|x| x.contains(inst)).unwrap();
+        line.split_whitespace().next().unwrap().to_string()
+    };
+    assert_eq!(name(" u0 "), name(" u1 "), "{ret}");
 }

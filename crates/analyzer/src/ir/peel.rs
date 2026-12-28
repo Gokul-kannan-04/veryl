@@ -442,8 +442,9 @@ pub fn peel_decided_loops(
 }
 
 pub fn is_test_module(module: &Module) -> bool {
-    symbol_table::get(module.signature.symbol)
-        .is_some_and(|x| matches!(&x.kind, SymbolKind::Module(x) if x.test.is_some()))
+    symbol_table::get(module.signature.symbol).is_some_and(
+        |x| matches!(&x.kind, SymbolKind::Module(x) if x.test.is_some() || x.testbench),
+    )
 }
 
 /// `stmts`, the body of an `always_comb`, with each top-level loop whose
@@ -989,6 +990,7 @@ impl<'a> Subst<'a> {
             SystemFunctionKind::Bits(x)
             | SystemFunctionKind::Clog2(x)
             | SystemFunctionKind::Onehot(x)
+            | SystemFunctionKind::IsUnknown(x)
             | SystemFunctionKind::Signed(x)
             | SystemFunctionKind::Unsigned(x) => self.expr(&mut x.0)?,
             SystemFunctionKind::Size(x, y) => {
@@ -1010,9 +1012,26 @@ impl<'a> Subst<'a> {
                     }
                 }
             }
-            SystemFunctionKind::Display(xs) | SystemFunctionKind::Write(xs) => {
+            SystemFunctionKind::Display(xs)
+            | SystemFunctionKind::Write(xs)
+            | SystemFunctionKind::Sformatf(xs) => {
                 for x in xs {
                     self.expr(&mut x.0)?;
+                }
+            }
+            SystemFunctionKind::Sformat(y, xs) => {
+                for x in xs {
+                    self.expr(&mut x.0)?;
+                }
+                if let ir::system_function::Output::Local(outputs) = y {
+                    for output in outputs {
+                        self.selector(
+                            output.id,
+                            &mut output.index,
+                            &mut output.select,
+                            &output.comptime,
+                        )?;
+                    }
                 }
             }
             SystemFunctionKind::Assert { cond, args, .. } => {
@@ -1991,6 +2010,7 @@ fn system_reads(call: &SystemFunctionCall, f: &mut impl FnMut(VarId)) {
         SystemFunctionKind::Bits(x)
         | SystemFunctionKind::Clog2(x)
         | SystemFunctionKind::Onehot(x)
+        | SystemFunctionKind::IsUnknown(x)
         | SystemFunctionKind::Signed(x)
         | SystemFunctionKind::Unsigned(x) => expr_reads(&x.0, f),
         SystemFunctionKind::Size(x, y) => {
@@ -2005,9 +2025,19 @@ fn system_reads(call: &SystemFunctionCall, f: &mut impl FnMut(VarId)) {
                 selector_reads(&dst.index, &dst.select, f);
             }
         }
-        SystemFunctionKind::Display(args) | SystemFunctionKind::Write(args) => {
+        SystemFunctionKind::Display(args)
+        | SystemFunctionKind::Write(args)
+        | SystemFunctionKind::Sformatf(args) => {
             for x in args {
                 expr_reads(&x.0, f);
+            }
+        }
+        SystemFunctionKind::Sformat(out, args) => {
+            for x in args {
+                expr_reads(&x.0, f);
+            }
+            for dst in out.local() {
+                selector_reads(&dst.index, &dst.select, f);
             }
         }
         SystemFunctionKind::Assert { cond, args, .. } => {

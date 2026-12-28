@@ -6,6 +6,7 @@ use crate::conv::checker::clock_domain::check_clock_domain;
 use crate::conv::checker::portability::check_initial_assign;
 use crate::conv::utils::eval_width_select;
 use crate::ir::ff_table::AssignTarget;
+use crate::ir::select_range::{constant_part_select_below_zero, part_select_out_of_range};
 use crate::ir::{
     AssignDestination, Comptime, Expression, Factor, FfTable, MemberSelectDomain, Op, Shape,
     ShapeRef, Type, TypeKind, ValueVariant,
@@ -97,7 +98,17 @@ impl VarPathSelect {
                 // With part_select the width select is member-relative, so it
                 // can't be checked against the base type here; to_base_select
                 // bounds-checks it against the member instead.
-                width_select.eval_comptime(context, &comptime.r#type, false);
+                let mut r#type = comptime.r#type.clone();
+                if r#type.is_struct_union()
+                    && r#type.width().is_empty()
+                    && let Some(element) = r#type.kind.width()
+                {
+                    r#type.flatten_struct_union_enum();
+                    r#type.set_concrete_width(Shape::new(vec![Some(element)]));
+                }
+                if !r#type.is_struct_union() || r#type.width().is_empty() {
+                    width_select.eval_comptime(context, &r#type, false);
+                }
             }
             comptime.r#type.array.drain(0..array_select.dimension());
 
@@ -113,6 +124,7 @@ impl VarPathSelect {
             }
 
             let width_select = if let Some(part_select) = &comptime.part_select {
+                comptime.member_enum = part_select.selected_enum_write(&width_select).map(Box::new);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;
@@ -275,6 +287,7 @@ impl VarPathSelect {
                 comptime.member_signed = None;
             }
             let width_select = if let Some(part_select) = &comptime.part_select {
+                comptime.member_enum = part_select.selected_enum_read(&width_select).map(Box::new);
                 let (select, domain) =
                     part_select.to_base_select_with_domain(context, &width_select)?;
                 comptime.member_select_domain = domain;
@@ -520,7 +533,7 @@ impl VarIndex {
     }
 
     pub fn to_select(self) -> VarSelect {
-        VarSelect(self.indices, self.range.map(|range| *range))
+        VarSelect(self.indices, self.range.map(|range| *range), None)
     }
 
     /// Shape of an unpacked selection, retaining a range's dimension even
@@ -671,7 +684,7 @@ impl VarIndex {
             first,
             Op::As,
             Expression::Term(Box::new(Factor::Value(Comptime {
-                value: ValueVariant::Type(coordinate_type),
+                value: ValueVariant::Type(Box::new(coordinate_type)),
                 r#type: target_type,
                 is_const: true,
                 is_global: true,
@@ -939,7 +952,11 @@ impl VarSelectOp {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct VarSelect(pub Vec<Expression>, pub Option<(VarSelectOp, Expression)>);
+pub struct VarSelect(
+    pub Vec<Expression>,
+    pub Option<(VarSelectOp, Expression)>,
+    pub Option<usize>,
+);
 
 impl VarSelect {
     pub fn set_instance(&mut self, instance: &InstanceIndex) {
@@ -984,7 +1001,7 @@ impl VarSelect {
             (self, VarSelect::default())
         } else {
             let x = self.0.drain(0..i).collect();
-            (VarSelect(x, None), self)
+            (VarSelect(x, None, None), self)
         }
     }
 
@@ -1046,7 +1063,7 @@ impl VarSelect {
                 .iter()
                 .take_while(|expression| expression.comptime().is_const)
                 .count();
-            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None);
+            let prefix = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
             prefix.eval_value(context, r#type, false).or_else(|| {
                 r#type
                     .total_width()
@@ -1128,6 +1145,7 @@ impl VarSelect {
                 } else {
                     Some(Value::new(0, 1, false))
                 };
+                let lead_value = beg.clone().filter(|_| constant_beg);
 
                 let mut beg = if let Some(beg) = beg {
                     beg.to_usize_saturating().unwrap_or(0)
@@ -1135,7 +1153,7 @@ impl VarSelect {
                     // Even if beg is unknown, single select can be determined
                     if self.1.is_none() {
                         let mut ret = r#type.to_owned();
-                        ret.drain(0..dim);
+                        ret.drain(0..dim.min(ret.dims()));
                         let ret = if !is_array && ret.is_empty() {
                             Some(Shape::new(vec![Some(1)]))
                         } else {
@@ -1153,6 +1171,23 @@ impl VarSelect {
                     let end = end_value.to_usize_saturating().unwrap_or(0);
                     if !matches!(op, VarSelectOp::Colon) && !end_value.is_xz() && end == 0 {
                         context.insert_error(AnalyzerError::zero_size(&range));
+                        return None;
+                    }
+                    if !end_value.is_xz()
+                        && let Some(lead) = &lead_value
+                        && let Some(kind) = constant_part_select_below_zero(op, lead, end)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                        return None;
+                    }
+                    if !constant_beg
+                        && !is_array
+                        && !end_value.is_xz()
+                        && let Some(Some(size)) = r#type.get(dim - 1).copied()
+                        && let Some(kind) =
+                            part_select_out_of_range(context, op, self.0.last().unwrap(), end, size)
+                    {
+                        context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
                         return None;
                     }
                     if !constant_beg && matches!(op, VarSelectOp::MinusColon) {
@@ -1458,6 +1493,19 @@ pub struct Variable {
     pub assigned: Vec<BigUint>,
     pub affiliation: Affiliation,
     pub token: TokenRange,
+    /// Left out of the native simulator's waveform (`#[nodump]`). Resolved
+    /// here, while the attribute table is at hand, rather than by the
+    /// simulator.
+    pub nodump: bool,
+}
+
+fn fit_width(mut value: Value, width: usize) -> Value {
+    if value.width() >= width {
+        value.trunc(width);
+        value
+    } else {
+        value.expand(width, true).into_owned()
+    }
 }
 
 impl Variable {
@@ -1494,6 +1542,14 @@ impl Variable {
             vec![0u32.into(); total_array]
         };
         let array_path_offsets = vec![0; r#type.array.dims()];
+        // An initial value such as a port default keeps the width of its
+        // expression; hold it at the declared width, as a write would.
+        let value = match r#type.total_width() {
+            Some(width) if !r#type.is_string() => {
+                value.into_iter().map(|x| fit_width(x, width)).collect()
+            }
+            _ => value,
+        };
 
         Self {
             id,
@@ -1505,6 +1561,7 @@ impl Variable {
             assigned,
             affiliation,
             token: *token,
+            nodump: attribute_table::contains(&token.beg, Attribute::NoDump),
         }
     }
 
@@ -1516,7 +1573,7 @@ impl Variable {
     pub fn set_value(
         &mut self,
         index: &[usize],
-        mut value: Value,
+        value: Value,
         range: Option<(usize, usize)>,
     ) -> bool {
         let Some(index) = self.r#type.array.calc_index(index) else {
@@ -1533,13 +1590,7 @@ impl Variable {
             return true;
         }
         if let Some(total_width) = self.total_width() {
-            let value_width = value.width();
-            let value = if value_width >= total_width {
-                value.trunc(total_width);
-                value
-            } else {
-                value.expand(total_width, true).into_owned()
-            };
+            let value = fit_width(value, total_width);
 
             if let Some(x) = self.value.get_mut(index) {
                 if let Some((beg, end)) = range {

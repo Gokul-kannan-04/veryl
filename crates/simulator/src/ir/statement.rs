@@ -1,6 +1,5 @@
 use crate::HashMap;
 use crate::HashSet;
-use crate::assert_buffer;
 use crate::backend::ChunkArtifact;
 use crate::ir::big_array::BigArrayFold;
 use crate::ir::context::{Context, Conv};
@@ -10,6 +9,7 @@ use crate::ir::expression::{
 };
 use crate::ir::module::BitRange;
 use crate::ir::partial_index::partial_index_base;
+use crate::ir::string_type_utils::{self, ProtoText, Text};
 use crate::ir::variable::{
     VarOffset, clip_select_to_width, native_bytes as calc_native_bytes, read_native_value,
     write_native_value,
@@ -20,6 +20,7 @@ use crate::ir::write_log::{
 };
 use crate::ir::{Expression, ProtoExpression, Value};
 use crate::output_buffer;
+use crate::sim_status::SimStatus;
 use crate::simulator_error::SimulatorError;
 use num_bigint::BigUint;
 use std::sync::Arc;
@@ -70,26 +71,47 @@ fn remaining_array_shape(
 
 /// `None` on a shape mismatch, leaving the caller's generic path to report it.
 pub(crate) fn const_array_element_exprs(
+    context: &mut Context,
     expr: &air::Expression,
+    target: Option<&air::Type>,
     elements: usize,
-) -> Option<Vec<ProtoExpression>> {
-    let (comptime, values) = const_array_operand(expr)?;
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
+    let Some((comptime, values)) = const_array_operand(expr) else {
+        return Ok(None);
+    };
     if values.len() != elements {
-        return None;
+        return Ok(None);
     }
-    let width = comptime.r#type.total_width()?;
-    let expr_context: ExpressionContext = (&comptime.expr_context).into();
+    let Some(width) = comptime.r#type.total_width() else {
+        return Ok(None);
+    };
+    if let Some(target) = target
+        && comptime.r#type.is_string()
+    {
+        let mut element = comptime.clone();
+        element.r#type.array.clear();
+        element.value = ValueVariant::Unknown;
 
-    Some(
-        values
-            .iter()
-            .map(|value| ProtoExpression::Value {
-                value: value.clone(),
-                width,
-                expr_context,
-            })
-            .collect(),
-    )
+        let mut expressions = Vec::with_capacity(elements);
+        for value in values {
+            let mut comptime = element.clone();
+            comptime.value = ValueVariant::Numeric(value.clone());
+            let expr = air::Expression::Term(Box::new(air::Factor::Value(comptime)));
+            expressions.push(ProtoExpression::conv_for(context, &expr, target)?);
+        }
+        return Ok(Some(expressions));
+    }
+
+    let expr_context = (&comptime.expr_context).into();
+    let expressions = values
+        .iter()
+        .map(|value| ProtoExpression::Value {
+            value: value.clone(),
+            width,
+            expr_context,
+        })
+        .collect();
+    Ok(Some(expressions))
 }
 
 /// An array literal wired straight to an unpacked-array port, e.g.
@@ -101,38 +123,44 @@ pub(crate) fn array_literal_element_exprs(
     expr: &air::Expression,
     r#type: &air::Type,
     elements: usize,
-) -> Option<Vec<ProtoExpression>> {
+) -> Result<Option<Vec<ProtoExpression>>, SimulatorError> {
     if !matches!(expr, air::Expression::ArrayLiteral(..)) {
-        return None;
+        return Ok(None);
     }
     let mut expr = expr.clone();
-    let array_exprs = eval_array_literal(
+    let Ok(Some(array_exprs)) = eval_array_literal(
         &mut context.scope().analyzer_context,
         Some(&r#type.array),
         Some(r#type.width()),
+        r#type.kind.width().unwrap_or(1),
         &mut expr,
-    )
-    .ok()??;
+    ) else {
+        return Ok(None);
+    };
 
     // The expansion emits one entry per element in flattened order, so the
     // k-th entry belongs to the k-th element.  A non-empty `select` means the
     // literal filled a packed vector rather than the array; that is not this
     // wiring.
     if array_exprs.iter().any(|x| !x.select.is_empty()) {
-        return None;
+        return Ok(None);
     }
 
     let mut out = Vec::with_capacity(elements);
     for array_expr in &array_exprs {
         if let Some(values) =
-            super::expression::array_slice_elements(context, &array_expr.expr).ok()?
+            super::expression::array_slice_elements(context, &array_expr.expr, Some(r#type))?
         {
             out.extend(values);
         } else {
-            out.push(Conv::conv(context, &array_expr.expr).ok()?);
+            out.push(ProtoExpression::conv_for(
+                context,
+                &array_expr.expr,
+                r#type,
+            )?);
         }
     }
-    (out.len() == elements).then_some(out)
+    Ok((out.len() == elements).then_some(out))
 }
 
 #[derive(Clone)]
@@ -220,7 +248,7 @@ pub enum SystemFunctionCall {
         args: Vec<Expression>,
     },
     Readmemh {
-        filename: String,
+        filename: Text,
         /// Shared because building the testbench program clones the statement.
         elements: Arc<[ReadmemhSlot]>,
         width: usize,
@@ -270,12 +298,16 @@ pub enum ProtoTbMethodKind {
         count: Option<ProtoExpression>,
         period: Option<ProtoExpression>,
     },
+    ClockStart {
+        max_cycles: Option<ProtoExpression>,
+        period: Option<ProtoExpression>,
+    },
     ResetAssert {
         clock: StrId,
         duration: Option<ProtoExpression>,
     },
     FileOpen {
-        path: String,
+        path: ProtoText,
         append: bool,
     },
     FileWrite {
@@ -319,6 +351,44 @@ pub enum ProtoTbMethodKind {
         capacity: u32,
         ret: Option<(VarId, RetWidthCheck)>,
     },
+    /// `$tb::runtime_args` methods.
+    RuntimeArg {
+        name: ProtoText,
+        op: ProtoRuntimeArgOp,
+        ret: Option<(VarId, RetWidthCheck)>,
+    },
+}
+
+#[derive(Clone, Debug, Hash)]
+pub enum ProtoRuntimeArgOp {
+    Exists,
+    GetInt(ProtoExpression),
+    GetString(ProtoText),
+}
+
+/// Pointer-bound form of [`ProtoRuntimeArgOp`].
+#[derive(Clone)]
+pub enum RuntimeArgOp {
+    Exists,
+    GetInt(Expression),
+    GetString(Text),
+}
+
+impl ProtoRuntimeArgOp {
+    /// The expression of the default value, if any.
+    pub fn default_expr(&self) -> Option<&ProtoExpression> {
+        match self {
+            ProtoRuntimeArgOp::Exists => None,
+            ProtoRuntimeArgOp::GetInt(x) | ProtoRuntimeArgOp::GetString(ProtoText(x)) => Some(x),
+        }
+    }
+
+    pub fn default_expr_mut(&mut self) -> Option<&mut ProtoExpression> {
+        match self {
+            ProtoRuntimeArgOp::Exists => None,
+            ProtoRuntimeArgOp::GetInt(x) | ProtoRuntimeArgOp::GetString(ProtoText(x)) => Some(x),
+        }
+    }
 }
 
 /// How a component method's returned width is validated before it lands
@@ -333,12 +403,69 @@ pub enum RetWidthCheck {
     Exact(u32),
 }
 
-/// Argument of a user-defined component method call: string literals are
-/// extracted at conv time, everything else stays an evaluatable expression.
+/// Argument of a user-defined component method call: a string (a constant
+/// or a runtime `string`) is passed as its text, anything else as its value.
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoComponentArg {
-    Str(String),
+    Text(ProtoText),
     Expr(ProtoExpression),
+    Ref(Box<ProtoComponentRef>),
+}
+
+/// A reference argument of a component method call. It is lowered with the
+/// variables it names, which `bind_component_refs` then turns into deferred
+/// connections of the component, so they are remapped, protected and checked
+/// like port connections.
+#[derive(Clone, Debug, Hash)]
+pub enum ProtoComponentRef {
+    Unbound {
+        /// `VRL_REF_*` kind.
+        kind: u32,
+        members: Vec<ProtoComponentRefMember>,
+        token: TokenRange,
+    },
+    Bound {
+        kind: u32,
+        /// Indices into the component's connections, one per member.
+        connects: Vec<u32>,
+    },
+}
+
+/// One referenced variable of a [`ProtoComponentRef`].
+#[derive(Clone, Debug, Hash)]
+pub struct ProtoComponentRefMember {
+    pub expr: ProtoExpression,
+    /// The clock or reset variable, and its element, whose events fire the
+    /// component.
+    pub event_var: Option<(VarId, u32)>,
+    pub desc: veryl_component_sys::PortDesc,
+}
+
+impl ProtoComponentArg {
+    /// The expressions the argument reads.
+    pub fn exprs(&self) -> Vec<&ProtoExpression> {
+        match self {
+            ProtoComponentArg::Text(ProtoText(e)) | ProtoComponentArg::Expr(e) => vec![e],
+            ProtoComponentArg::Ref(r) => match r.as_ref() {
+                ProtoComponentRef::Unbound { members, .. } => {
+                    members.iter().map(|m| &m.expr).collect()
+                }
+                ProtoComponentRef::Bound { .. } => vec![],
+            },
+        }
+    }
+
+    pub fn exprs_mut(&mut self) -> Vec<&mut ProtoExpression> {
+        match self {
+            ProtoComponentArg::Text(ProtoText(e)) | ProtoComponentArg::Expr(e) => vec![e],
+            ProtoComponentArg::Ref(r) => match r.as_mut() {
+                ProtoComponentRef::Unbound { members, .. } => {
+                    members.iter_mut().map(|m| &mut m.expr).collect()
+                }
+                ProtoComponentRef::Bound { .. } => vec![],
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -347,12 +474,16 @@ pub enum TbMethodKind {
         count: Option<Expression>,
         period: Option<Expression>,
     },
+    ClockStart {
+        max_cycles: Option<Expression>,
+        period: Option<Expression>,
+    },
     ResetAssert {
         clock: StrId,
         duration: Option<Expression>,
     },
     FileOpen {
-        path: String,
+        path: Text,
         append: bool,
     },
     FileWrite {
@@ -393,13 +524,23 @@ pub enum TbMethodKind {
         capacity: u32,
         ret: Option<(VarId, RetWidthCheck)>,
     },
+    RuntimeArg {
+        name: Text,
+        op: RuntimeArgOp,
+        ret: Option<(VarId, RetWidthCheck)>,
+    },
 }
 
 /// Pointer-bound form of [`ProtoComponentArg`].
 #[derive(Clone)]
 pub enum ComponentArg {
-    Str(String),
+    Text(Text),
     Expr(Expression),
+    /// A bound [`ProtoComponentRef`].
+    Ref {
+        kind: u32,
+        connects: Vec<u32>,
+    },
 }
 
 #[derive(Clone)]
@@ -460,6 +601,8 @@ pub enum Statement {
     Compiled(CompiledStmt),
     /// Consecutive `Compiled` chunks sharing the same `artifact`.
     CompiledBatch(CompiledBatchStmt),
+    /// One class of a hierarchy template instance, run through its cells.
+    HierClass(Box<crate::ir::hier_cells::HierClassRun>),
     SequentialBlock(Vec<Statement>),
     SystemFunctionCall(SystemFunctionCall),
     TbMethodCall {
@@ -504,6 +647,9 @@ pub fn patch_stmt_log_buf(s: &mut Statement, log_buf: *mut u8) {
             c.log_buf = log_buf;
         }
         Statement::CompiledBatch(c) => {
+            c.log_buf = log_buf;
+        }
+        Statement::HierClass(c) => {
             c.log_buf = log_buf;
         }
         Statement::If(if_stmt) => {
@@ -552,7 +698,7 @@ impl Statement {
         matches!(self, Statement::Compiled(_) | Statement::CompiledBatch(_))
     }
 
-    pub fn eval_step(&self, mask_cache: &mut MaskCache) -> ControlFlow {
+    pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) -> ControlFlow {
         match self {
             Statement::Assign(x) => {
                 x.eval_step(mask_cache);
@@ -562,8 +708,8 @@ impl Statement {
                 x.eval_step(mask_cache);
                 ControlFlow::Continue
             }
-            Statement::If(x) => x.eval_step(mask_cache),
-            Statement::Case(x) => x.eval_step(mask_cache),
+            Statement::If(x) => x.eval_step(mask_cache, status),
+            Statement::Case(x) => x.eval_step(mask_cache, status),
             Statement::For(x) => {
                 let r = &x.range;
                 let (start, start_shape) = r.start.eval(mask_cache);
@@ -579,7 +725,7 @@ impl Statement {
                         write_native_value(x.var_ptr, x.var_native_bytes, x.var_use_4state, &val);
                     }
                     for s in &x.body {
-                        if s.eval_step(mask_cache) == ControlFlow::Break {
+                        if s.eval_step(mask_cache, status) == ControlFlow::Break {
                             return ControlFlow::Break;
                         }
                     }
@@ -619,7 +765,7 @@ impl Statement {
                                 i = n
                             }
                             _ => {
-                                assert_buffer::record_fatal(format!(
+                                status.record_fatal(format!(
                                     "for-loop step does not advance the loop variable (stuck at {i}) at {}:{}:{}",
                                     x.token.beg.source, x.token.beg.line, x.token.beg.column
                                 ));
@@ -650,16 +796,20 @@ impl Statement {
                 }
                 ControlFlow::Continue
             },
+            Statement::HierClass(c) => unsafe {
+                c.run();
+                ControlFlow::Continue
+            },
             Statement::SequentialBlock(body) => {
                 for s in body {
-                    if s.eval_step(mask_cache) == ControlFlow::Break {
+                    if s.eval_step(mask_cache, status) == ControlFlow::Break {
                         return ControlFlow::Break;
                     }
                 }
                 ControlFlow::Continue
             }
             Statement::SystemFunctionCall(x) => {
-                x.eval_step(mask_cache);
+                x.eval_step(mask_cache, status);
                 ControlFlow::Continue
             }
             Statement::TbMethodCall { .. } => ControlFlow::Continue,
@@ -677,7 +827,10 @@ impl Statement {
                     s.gather_variable(inputs, outputs);
                 }
             }
-            Statement::Compiled(_) | Statement::CompiledBatch(_) | Statement::Break => {}
+            Statement::Compiled(_)
+            | Statement::CompiledBatch(_)
+            | Statement::HierClass(_)
+            | Statement::Break => {}
             Statement::SequentialBlock(body) => {
                 for s in body {
                     s.gather_variable(inputs, outputs);
@@ -726,6 +879,7 @@ pub(crate) fn make_ff_stores_direct(stmts: &mut [Statement]) {
             // the JIT path, so none reach here.
             Statement::Compiled(_)
             | Statement::CompiledBatch(_)
+            | Statement::HierClass(_)
             | Statement::SystemFunctionCall(_)
             | Statement::Break
             | Statement::TbMethodCall { .. } => {}
@@ -769,7 +923,70 @@ fn trim_leading_zeros(s: &str) -> String {
     }
 }
 
-fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
+/// One `%[-][0][width]<conv>` conversion of a `$display` format string.
+pub(crate) struct FormatSpec {
+    pub left_justify: bool,
+    /// A leading `0` is C's pad-with-zeros flag; `%0d` is its degenerate
+    /// case, which Verilog reads as the minimal form.
+    pub zero_pad: bool,
+    pub width: Option<usize>,
+    /// Index of the conversion character; `None` when the string ends
+    /// before it.
+    pub conv: Option<usize>,
+}
+
+/// Parses the conversion starting at the `%` at `chars[start]`. The width
+/// belongs to the spec and has to be consumed with it: left in place, `%0d`
+/// prints literally AND leaves its argument to the next conversion, sliding
+/// every later one along.
+pub(crate) fn parse_format_spec(chars: &[char], start: usize) -> FormatSpec {
+    let mut j = start + 1;
+    let left_justify = chars.get(j) == Some(&'-');
+    if left_justify {
+        j += 1;
+    }
+    let digits_start = j;
+    while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+        j += 1;
+    }
+    let zero_pad = chars.get(digits_start) == Some(&'0');
+    let width: Option<usize> = (j > digits_start).then(|| {
+        chars[digits_start..j].iter().fold(0usize, |acc, c| {
+            acc.saturating_mul(10)
+                .saturating_add(c.to_digit(10).unwrap() as usize)
+                .min(MAX_FIELD_WIDTH)
+        })
+    });
+    FormatSpec {
+        left_justify,
+        zero_pad,
+        width,
+        conv: (j < chars.len()).then_some(j),
+    }
+}
+
+/// Whether a conversion character consumes an argument.
+pub(crate) fn format_conv_takes_arg(conv: char) -> bool {
+    matches!(
+        conv,
+        'h' | 'H'
+            | 'x'
+            | 'X'
+            | 'd'
+            | 'D'
+            | 'o'
+            | 'O'
+            | 'b'
+            | 'B'
+            | 'c'
+            | 'C'
+            | 's'
+            | 'S'
+            | crate::string_pool::HANDLE_SPEC
+    )
+}
+
+pub(crate) fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
     let chars: Vec<char> = format_str.chars().collect();
     let mut result = String::new();
     let mut arg_idx = 0;
@@ -781,34 +998,18 @@ fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
             i += 1;
             continue;
         }
-        // `%[-][0][width]<conv>`.  The width belongs to the spec and has to
-        // be consumed with it: left in place, `%0d` prints literally AND
-        // leaves its argument to the next conversion, sliding every later
-        // one along.
         let start = i;
-        let mut j = i + 1;
-        let left_justify = chars.get(j) == Some(&'-');
-        if left_justify {
-            j += 1;
-        }
-        let digits_start = j;
-        while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
-            j += 1;
-        }
-        // A leading `0` is C's pad-with-zeros flag; `%0d` is its degenerate
-        // case, which Verilog reads as the minimal form.
-        let zero_pad = chars.get(digits_start) == Some(&'0');
-        let width: Option<usize> = (j > digits_start).then(|| {
-            chars[digits_start..j].iter().fold(0usize, |acc, c| {
-                acc.saturating_mul(10)
-                    .saturating_add(c.to_digit(10).unwrap() as usize)
-                    .min(MAX_FIELD_WIDTH)
-            })
-        });
-        let Some(&spec) = chars.get(j) else {
+        let FormatSpec {
+            left_justify,
+            zero_pad,
+            width,
+            conv,
+        } = parse_format_spec(&chars, start);
+        let Some(j) = conv else {
             result.extend(&chars[start..]);
             break;
         };
+        let spec = chars[j];
         i = j + 1;
 
         let mut take = |f: &dyn Fn(&AnalyzerValue) -> String| -> String {
@@ -829,6 +1030,7 @@ fn format_display_string(format_str: &str, values: &[AnalyzerValue]) -> String {
             'b' | 'B' => take(&|v| v.format_bin()),
             'c' | 'C' => take(&|v| ((v.payload_u64() & 0xFF) as u8 as char).to_string()),
             's' | 'S' => take(&byte_value_to_string_lossy),
+            crate::string_pool::HANDLE_SPEC => take(&|v| crate::string_pool::text(v.payload_u64())),
             'm' | 'M' => "<hierarchy>".to_string(),
             't' | 'T' => "0".to_string(),
             _ => {
@@ -879,6 +1081,20 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
     }
 }
 
+/// The `newline` code of [`veryl_aot_sysfn_print`] that stands for `$finish`.
+pub(crate) const AOT_SYSFN_FINISH: u32 = 2;
+
+thread_local! {
+    /// A `$finish` an AOT-C event ran, for the simulator to record once the
+    /// event returns: the compiled code has no `SimStatus` to set.
+    static AOT_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an AOT-C event ran `$finish` since the last call.
+pub(crate) fn take_aot_finish() -> bool {
+    AOT_FINISH.with(|f| f.replace(false))
+}
+
 /// Callback invoked by AOT-C event `.so` code for `$display` / `$write`.
 /// Mirrors `SystemFunctionCall::{Display,Write}::eval_step` so emitted output is
 /// byte-identical and flows through the same thread-local `output_buffer` (which
@@ -886,7 +1102,8 @@ pub fn format_output(format_str: &str, values: &[AnalyzerValue]) -> String {
 /// format-string bytes; `widths` carries `n` packed argument widths and `vals`
 /// their payloads, `ceil(width / 64)` words per argument, least significant
 /// first; `newline` is 1 for `$display`,
-/// 0 for `$write`.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
+/// 0 for `$write`, and [`AOT_SYSFN_FINISH`] for an event's `$finish`, which
+/// takes no format.  The pointer is handed to the `.so` via `veryl_set_sysfn_cb`
 /// in `compile_source`.
 ///
 /// # Safety
@@ -901,6 +1118,12 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
     n: usize,
     newline: u32,
 ) {
+    if newline == AOT_SYSFN_FINISH {
+        if !output_buffer::muted() {
+            AOT_FINISH.with(|f| f.set(true));
+        }
+        return;
+    }
     let fmt = if fmt.is_null() || fmt_len == 0 {
         ""
     } else {
@@ -955,7 +1178,10 @@ pub unsafe extern "C" fn veryl_aot_sysfn_print(
 }
 
 impl SystemFunctionCall {
-    pub fn eval_step(&self, mask_cache: &mut MaskCache) {
+    pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) {
+        if output_buffer::muted() {
+            return;
+        }
         match self {
             SystemFunctionCall::Display { format_str, args } => {
                 let values: Vec<_> = args.iter().map(|e| e.eval(mask_cache)).collect();
@@ -986,7 +1212,7 @@ impl SystemFunctionCall {
                 elements,
                 width,
             } => {
-                let content = read_hex_file(filename);
+                let content = read_hex_file(&filename.eval(mask_cache));
                 let mut i = 0usize;
                 for_each_hex_item(&content, *width, |item| {
                     let value = match item {
@@ -1021,14 +1247,14 @@ impl SystemFunctionCall {
                 if val.payload_u64() == 0 {
                     let msg = format_assert_message(format_str, args, mask_cache);
                     match kind {
-                        AssertKind::Fatal => assert_buffer::record_fatal(msg),
-                        AssertKind::Continue => assert_buffer::record_continue(msg),
+                        AssertKind::Fatal => status.record_fatal(msg),
+                        AssertKind::Continue => status.record_continue(msg),
                     }
                 }
             }
-            SystemFunctionCall::Finish => {
-                // Handled by testbench driver
-            }
+            // `$finish` in an `initial` block is a testbench statement; here
+            // it is in the design, and ends the run at the end of the cycle.
+            SystemFunctionCall::Finish => status.record_finish(),
         }
     }
 
@@ -1040,7 +1266,10 @@ impl SystemFunctionCall {
                     e.gather_variable(inputs, &mut dummy_outputs);
                 }
             }
-            SystemFunctionCall::Readmemh { .. } => {}
+            SystemFunctionCall::Readmemh { filename, .. } => {
+                let mut dummy_outputs = vec![];
+                filename.0.gather_variable(inputs, &mut dummy_outputs);
+            }
             SystemFunctionCall::Assert { condition, .. } => {
                 let mut dummy_outputs = vec![];
                 condition.gather_variable(inputs, &mut dummy_outputs);
@@ -1061,7 +1290,7 @@ pub enum ProtoSystemFunctionCall {
         args: Vec<ProtoExpression>,
     },
     Readmemh {
-        filename: String,
+        filename: ProtoText,
         elements: Vec<ReadmemhElement>,
         width: usize,
         /// A target inside an instance.  Its offsets exist only once the
@@ -1114,7 +1343,7 @@ impl std::hash::Hash for ProtoReadmemhHier {
     }
 }
 
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug)]
 pub struct ProtoAssignDynamicStatement {
     pub dst_base: VarOffset,
     pub dst_stride: isize,
@@ -1122,7 +1351,7 @@ pub struct ProtoAssignDynamicStatement {
     pub dst_index_expr: ProtoExpression,
     pub dst_width: usize,
     pub select: Option<(usize, usize)>,
-    pub dynamic_select: Option<ProtoDynamicBitSelect>,
+    pub dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
     pub rhs_select: Option<(usize, usize)>,
     pub expr: ProtoExpression,
     /// Canonical (current) base byte offset for FF variables.
@@ -1131,6 +1360,38 @@ pub struct ProtoAssignDynamicStatement {
     /// `force_ff`, which puts every element of a runtime-indexed array in FF
     /// storage so the stride is uniform, comb-driven elements included.
     pub comb_direct: bool,
+}
+
+impl std::hash::Hash for ProtoAssignDynamicStatement {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let ProtoAssignDynamicStatement {
+            dst_base,
+            dst_stride,
+            dst_num_elements,
+            dst_index_expr,
+            dst_width,
+            select,
+            dynamic_select,
+            rhs_select,
+            expr,
+            dst_ff_current_base_offset,
+            comb_direct,
+        } = self;
+        dst_base.hash(state);
+        dst_stride.hash(state);
+        dst_num_elements.hash(state);
+        dst_index_expr.hash(state);
+        dst_width.hash(state);
+        select.hash(state);
+        dynamic_select.hash(state);
+        rhs_select.hash(state);
+        expr.hash(state);
+        // See `ProtoAssignStatement`'s hash.
+        if dst_base.is_ff() {
+            dst_ff_current_base_offset.hash(state);
+        }
+        comb_direct.hash(state);
+    }
 }
 
 /// Reused compiled block from a cached module instance.  Byte deltas
@@ -1154,6 +1415,77 @@ pub struct CompiledBlockStatement {
     /// relocates by a zero delta hands the same list to every test rather than
     /// deep-cloning the whole tree per test (`backend::inst::relocate_entry`).
     pub original_stmts: Arc<Vec<ProtoStatement>>,
+    /// Code shared by every instance of a hierarchy template: the block is
+    /// never expanded back into its originals.
+    pub shared: bool,
+    /// Runs as the dirty-tracked cells of one template class instead of
+    /// `artifact` (see `ir::hier_cells`).
+    pub hier: Option<HierRef>,
+}
+
+#[derive(Clone)]
+pub struct HierRef {
+    pub(crate) cells: Arc<crate::ir::hier_cells::HierCells>,
+    pub(crate) class: u32,
+    /// The instance's partition in the dataflow cell layout; numbered once
+    /// the comb list is final.
+    pub(crate) partition: u32,
+    /// This class block's index among the class runs of its module, which
+    /// compiled code passes to name it.
+    pub(crate) run: u32,
+    /// The class's reads and writes, standing in for walking `original_stmts`.
+    pub(crate) summary: Arc<crate::ir::hier::HierSummary>,
+    /// The template's comb bytes in the reference instance's offsets.
+    pub(crate) region: (isize, isize),
+    /// The class's template statements at the template's own offsets, shared
+    /// by every instance; `original_stmts` stays empty, since one shifted copy
+    /// per instance would hold the template many times over.
+    pub(crate) class_stmts: Arc<Vec<ProtoStatement>>,
+}
+
+impl CompiledBlockStatement {
+    /// The statements this block executes, at this instance's offsets.
+    pub fn originals(&self) -> std::borrow::Cow<'_, [ProtoStatement]> {
+        match &self.hier {
+            Some(h) => std::borrow::Cow::Owned(
+                h.class_stmts
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        s.adjust_offsets(self.ff_delta_bytes, self.comb_delta_bytes);
+                        s
+                    })
+                    .collect(),
+            ),
+            None => std::borrow::Cow::Borrowed(&self.original_stmts),
+        }
+    }
+
+    /// The `i`th of `originals()`, made alone.
+    pub fn original_at(&self, i: usize) -> ProtoStatement {
+        match &self.hier {
+            Some(h) => {
+                let mut s = h.class_stmts[i].clone();
+                s.adjust_offsets(self.ff_delta_bytes, self.comb_delta_bytes);
+                s
+            }
+            None => self.original_stmts[i].clone(),
+        }
+    }
+
+    pub fn has_originals(&self) -> bool {
+        self.hier.is_some() || !self.original_stmts.is_empty()
+    }
+
+    /// `originals()` before they are moved to this instance, with the
+    /// `(ff, comb)` delta that moves an offset they name: a walk that only
+    /// collects offsets moves those instead of a copy of a whole class.
+    pub fn unshifted_originals(&self) -> (&[ProtoStatement], isize, isize) {
+        match &self.hier {
+            Some(h) => (&h.class_stmts, self.ff_delta_bytes, self.comb_delta_bytes),
+            None => (&self.original_stmts, 0, 0),
+        }
+    }
 }
 
 // `stmt_deps` and `original_stmts` are excluded from `Debug` and `Hash`: both are
@@ -1176,9 +1508,18 @@ impl std::fmt::Debug for CompiledBlockStatement {
             ff_canonical_offsets,
             stmt_deps: _,
             original_stmts: _,
+            shared,
+            hier,
         } = self;
         f.debug_struct("CompiledBlockStatement")
-            .field("artifact", artifact)
+            .field("shared", shared)
+            .field(
+                "hier",
+                &hier
+                    .as_ref()
+                    .map(|h| (h.cells.fingerprint, h.class, h.partition, h.run)),
+            )
+            .field("artifact", &hier.is_none().then_some(artifact))
             .field("ff_delta_bytes", ff_delta_bytes)
             .field("comb_delta_bytes", comb_delta_bytes)
             .field("input_offsets", input_offsets)
@@ -1199,8 +1540,18 @@ impl std::hash::Hash for CompiledBlockStatement {
             ff_canonical_offsets,
             stmt_deps: _,
             original_stmts: _,
+            shared,
+            hier,
         } = self;
-        artifact.hash(state);
+        shared.hash(state);
+        hier.as_ref()
+            .map(|h| (h.cells.fingerprint, h.class, h.partition, h.run))
+            .hash(state);
+        // A template class runs through its cells; its artifact's address
+        // would only make the hash differ between runs.
+        if hier.is_none() {
+            artifact.hash(state);
+        }
         ff_delta_bytes.hash(state);
         comb_delta_bytes.hash(state);
         input_offsets.hash(state);
@@ -1363,13 +1714,14 @@ impl std::hash::Hash for ProtoForStatement {
     }
 }
 
+/// The variants few statements use are boxed to keep the common ones small.
 #[derive(Clone, Debug, Hash)]
 pub enum ProtoStatement {
     Assign(ProtoAssignStatement),
-    AssignDynamic(ProtoAssignDynamicStatement),
+    AssignDynamic(Box<ProtoAssignDynamicStatement>),
     If(ProtoIfStatement),
     Case(ProtoCaseStatement),
-    For(ProtoForStatement),
+    For(Box<ProtoForStatement>),
     Break,
     SystemFunctionCall(ProtoSystemFunctionCall),
     CompiledBlock(CompiledBlockStatement),
@@ -1386,6 +1738,125 @@ pub enum ProtoStatement {
     /// stage ever sees this — the write-side twin of
     /// `ProtoExpression::HierVariable`.
     HierAssign(Box<ProtoHierAssign>),
+    /// One template instance's statements of one clock or reset event, kept
+    /// whole from its conversion until `expand_hier_events` lays them out.
+    HierEvents(Box<ProtoHierEvents>),
+}
+
+#[derive(Clone, Debug, Hash)]
+pub struct ProtoHierEvents {
+    /// The template's statements in the reference instance's coordinates,
+    /// shared by every instance.
+    pub(crate) stmts: Arc<Vec<ProtoStatement>>,
+    pub(crate) ff_delta: isize,
+    pub(crate) comb_delta: isize,
+    /// Port storage the instance reads from its parent instead, in the
+    /// instance's coordinates (see `clock_reset_inputs`).
+    pub(crate) inputs: Vec<(VarOffset, VarOffset)>,
+    /// `inputs` already name its template's boundary: an enclosing template
+    /// only redirects them (see `hier::read_from_parent`).
+    pub(crate) at_boundary: bool,
+}
+
+impl ProtoHierEvents {
+    pub(crate) fn expand(&self) -> Vec<ProtoStatement> {
+        let map: HashMap<VarOffset, VarOffset> = self.inputs.iter().copied().collect();
+        self.stmts
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                s.adjust_offsets(self.ff_delta, self.comb_delta);
+                if !map.is_empty() {
+                    s.remap_offsets(&map);
+                }
+                s
+            })
+            .collect()
+    }
+}
+
+/// `stmts` with every template node laid out, for a pass that only reads
+/// them; borrowed when there is none.
+pub(crate) fn flat_stmts(stmts: &[ProtoStatement]) -> std::borrow::Cow<'_, [ProtoStatement]> {
+    if !stmts
+        .iter()
+        .any(|s| matches!(s, ProtoStatement::HierEvents(_)))
+    {
+        return std::borrow::Cow::Borrowed(stmts);
+    }
+    let mut flat = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            ProtoStatement::HierEvents(h) => flat.extend(h.expand()),
+            other => flat.push(other.clone()),
+        }
+    }
+    std::borrow::Cow::Owned(flat)
+}
+
+/// `events` with every template node laid out, for a pass that only reads
+/// them; borrowed when there is none.
+pub(crate) fn flat_events(
+    events: &HashMap<crate::ir::Event, Vec<ProtoStatement>>,
+) -> std::borrow::Cow<'_, HashMap<crate::ir::Event, Vec<ProtoStatement>>> {
+    let any = events
+        .values()
+        .flatten()
+        .any(|s| matches!(s, ProtoStatement::HierEvents(_)));
+    if !any {
+        return std::borrow::Cow::Borrowed(events);
+    }
+    let mut flat = events.clone();
+    expand_hier_events(&mut flat);
+    std::borrow::Cow::Owned(flat)
+}
+
+/// Lay one event's template nodes out in place, moving each gate's range of
+/// top-level statements with the statements it covers.  A gate never splits
+/// a node, so its ends map exactly.
+pub(crate) fn expand_gated(
+    stmts: &mut Vec<ProtoStatement>,
+    gates: &mut [crate::ir::opt::event_gate::EventGate],
+) {
+    if !stmts
+        .iter()
+        .any(|s| matches!(s, ProtoStatement::HierEvents(_)))
+    {
+        return;
+    }
+    let taken = std::mem::take(stmts);
+    let mut at = Vec::with_capacity(taken.len() + 1);
+    for s in taken {
+        at.push(stmts.len());
+        match s {
+            ProtoStatement::HierEvents(h) => stmts.extend(h.expand()),
+            other => stmts.push(other),
+        }
+    }
+    at.push(stmts.len());
+    for g in gates {
+        g.lo = at[g.lo];
+        g.hi = at[g.hi];
+    }
+}
+
+/// Lay every template instance's event statements out in place.
+pub(crate) fn expand_hier_events(events: &mut HashMap<crate::ir::Event, Vec<ProtoStatement>>) {
+    for stmts in events.values_mut() {
+        if !stmts
+            .iter()
+            .any(|s| matches!(s, ProtoStatement::HierEvents(_)))
+        {
+            continue;
+        }
+        let taken = std::mem::take(stmts);
+        for s in taken {
+            match s {
+                ProtoStatement::HierEvents(h) => stmts.extend(h.expand()),
+                other => stmts.push(other),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1441,11 +1912,17 @@ impl ProtoStatement {
             ProtoStatement::SequentialBlock(b) => {
                 b.iter().map(ProtoStatement::statement_mass).sum()
             }
-            ProtoStatement::CompiledBlock(cb) => cb
-                .original_stmts
-                .iter()
-                .map(ProtoStatement::statement_mass)
-                .sum(),
+            ProtoStatement::CompiledBlock(cb) => match &cb.hier {
+                Some(h) => h.summary.mass,
+                None => cb
+                    .original_stmts
+                    .iter()
+                    .map(ProtoStatement::statement_mass)
+                    .sum(),
+            },
+            ProtoStatement::HierEvents(h) => {
+                h.stmts.iter().map(ProtoStatement::statement_mass).sum()
+            }
             _ => 0,
         };
         1 + kids
@@ -1480,6 +1957,9 @@ impl ProtoStatement {
             | ProtoStatement::TbMethodCall { .. } => false,
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -1538,7 +2018,10 @@ impl ProtoStatement {
                         arg.adjust_offsets(ff_delta, comb_delta);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { elements, .. } => {
+                ProtoSystemFunctionCall::Readmemh {
+                    filename, elements, ..
+                } => {
+                    filename.0.adjust_offsets(ff_delta, comb_delta);
                     for elem in elements {
                         elem.current = elem.current.adjust(ff_delta, comb_delta);
                         if let Some(next) = &mut elem.next_offset {
@@ -1589,7 +2072,11 @@ impl ProtoStatement {
                 }
             }
             ProtoStatement::TbMethodCall { method, .. } => match method {
-                ProtoTbMethodKind::ClockNext { count, period } => {
+                ProtoTbMethodKind::ClockNext { count, period }
+                | ProtoTbMethodKind::ClockStart {
+                    max_cycles: count,
+                    period,
+                } => {
                     if let Some(c) = count {
                         c.adjust_offsets(ff_delta, comb_delta);
                     }
@@ -1609,7 +2096,7 @@ impl ProtoStatement {
                 }
                 ProtoTbMethodKind::Component { args, .. } => {
                     for a in args {
-                        if let ProtoComponentArg::Expr(e) = a {
+                        for e in a.exprs_mut() {
                             e.adjust_offsets(ff_delta, comb_delta);
                         }
                     }
@@ -1626,8 +2113,16 @@ impl ProtoStatement {
                     min.adjust_offsets(ff_delta, comb_delta);
                     max.adjust_offsets(ff_delta, comb_delta);
                 }
-                ProtoTbMethodKind::FileOpen { .. }
-                | ProtoTbMethodKind::FileClose
+                ProtoTbMethodKind::FileOpen { path, .. } => {
+                    path.0.adjust_offsets(ff_delta, comb_delta);
+                }
+                ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
+                    name.0.adjust_offsets(ff_delta, comb_delta);
+                    if let Some(e) = op.default_expr_mut() {
+                        e.adjust_offsets(ff_delta, comb_delta);
+                    }
+                }
+                ProtoTbMethodKind::FileClose
                 | ProtoTbMethodKind::FileFlush
                 | ProtoTbMethodKind::RandomGet { .. }
                 | ProtoTbMethodKind::RandomGetSeed { .. } => {}
@@ -1635,6 +2130,14 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &mut ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(h) => {
+                h.ff_delta += ff_delta;
+                h.comb_delta += comb_delta;
+                for (from, to) in &mut h.inputs {
+                    *from = from.adjust(ff_delta, comb_delta);
+                    *to = to.adjust(ff_delta, comb_delta);
+                }
             }
         }
     }
@@ -1688,6 +2191,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -1748,7 +2254,10 @@ impl ProtoStatement {
                         arg.remap_offsets_with(f);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { elements, .. } => {
+                ProtoSystemFunctionCall::Readmemh {
+                    filename, elements, ..
+                } => {
+                    filename.0.remap_offsets_with(f);
                     for elem in elements {
                         elem.current = f(elem.current);
                     }
@@ -1789,7 +2298,11 @@ impl ProtoStatement {
                 }
             }
             ProtoStatement::TbMethodCall { method, .. } => match method {
-                ProtoTbMethodKind::ClockNext { count, period } => {
+                ProtoTbMethodKind::ClockNext { count, period }
+                | ProtoTbMethodKind::ClockStart {
+                    max_cycles: count,
+                    period,
+                } => {
                     if let Some(c) = count {
                         c.remap_offsets_with(f);
                     }
@@ -1809,7 +2322,7 @@ impl ProtoStatement {
                 }
                 ProtoTbMethodKind::Component { args, .. } => {
                     for a in args {
-                        if let ProtoComponentArg::Expr(e) = a {
+                        for e in a.exprs_mut() {
                             e.remap_offsets_with(f);
                         }
                     }
@@ -1826,8 +2339,16 @@ impl ProtoStatement {
                     min.remap_offsets_with(f);
                     max.remap_offsets_with(f);
                 }
-                ProtoTbMethodKind::FileOpen { .. }
-                | ProtoTbMethodKind::FileClose
+                ProtoTbMethodKind::FileOpen { path, .. } => {
+                    path.0.remap_offsets_with(f);
+                }
+                ProtoTbMethodKind::RuntimeArg { name, op, .. } => {
+                    name.0.remap_offsets_with(f);
+                    if let Some(e) = op.default_expr_mut() {
+                        e.remap_offsets_with(f);
+                    }
+                }
+                ProtoTbMethodKind::FileClose
                 | ProtoTbMethodKind::FileFlush
                 | ProtoTbMethodKind::RandomGet { .. }
                 | ProtoTbMethodKind::RandomGetSeed { .. } => {}
@@ -1835,6 +2356,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &mut ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &mut ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -1918,7 +2442,9 @@ impl ProtoStatement {
                         arg.gather_variable_offsets(inputs);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => {
+                    filename.0.gather_variable_offsets(inputs);
+                }
                 ProtoSystemFunctionCall::Assert {
                     condition, args, ..
                 } => {
@@ -1968,6 +2494,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets(inputs);
                 }
+                outputs.push(x.var_offset);
                 for s in &x.body {
                     s.gather_variable_offsets(inputs, outputs);
                 }
@@ -2011,6 +2538,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -2064,7 +2594,9 @@ impl ProtoStatement {
                         arg.gather_reads_with_ranges(out);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => {
+                    filename.0.gather_reads_with_ranges(out);
+                }
                 ProtoSystemFunctionCall::Assert {
                     condition, args, ..
                 } => {
@@ -2117,6 +2649,9 @@ impl ProtoStatement {
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
             }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
+            }
         }
     }
 
@@ -2136,6 +2671,9 @@ impl ProtoStatement {
             }
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
             ProtoStatement::AssignDynamic(_)
             | ProtoStatement::Assign(_)
@@ -2162,11 +2700,14 @@ impl ProtoStatement {
                     s.gather_dynamic_write_spans(out);
                 }
             }
-            ProtoStatement::CompiledBlock(x) => {
-                for s in x.original_stmts.iter() {
-                    s.gather_dynamic_write_spans(out);
+            ProtoStatement::CompiledBlock(x) => match &x.hier {
+                Some(h) => h.summary.dynamic_writes(x, out),
+                None => {
+                    for s in x.original_stmts.iter() {
+                        s.gather_dynamic_write_spans(out);
+                    }
                 }
-            }
+            },
         }
     }
 
@@ -2241,7 +2782,9 @@ impl ProtoStatement {
                         arg.gather_variable_offsets_expanded(fold, inputs);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => {
+                    filename.0.gather_variable_offsets_expanded(fold, inputs);
+                }
                 ProtoSystemFunctionCall::Assert {
                     condition, args, ..
                 } => {
@@ -2259,7 +2802,9 @@ impl ProtoStatement {
                 // DynamicVariable expansions are applied; fall back to the
                 // cached base+last input_offsets / output_offsets if the
                 // originals weren't retained.
-                if !x.original_stmts.is_empty() {
+                if let Some(h) = &x.hier {
+                    h.summary.gather_expanded(x, fold, inputs, outputs);
+                } else if !x.original_stmts.is_empty() {
                     for s in x.original_stmts.iter() {
                         s.gather_variable_offsets_expanded(fold, inputs, outputs);
                     }
@@ -2285,6 +2830,7 @@ impl ProtoStatement {
                 for e in x.range.dynamic_bounds() {
                     e.gather_variable_offsets_expanded(fold, inputs);
                 }
+                outputs.push(fold.canon(x.var_offset));
                 for s in &x.body {
                     s.gather_variable_offsets_expanded(fold, inputs, outputs);
                 }
@@ -2304,6 +2850,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -2360,15 +2909,22 @@ impl ProtoStatement {
                         arg.collect_big_arrays(fold);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } | ProtoSystemFunctionCall::Finish => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => {
+                    filename.0.collect_big_arrays(fold);
+                }
+                ProtoSystemFunctionCall::Finish => {}
             },
             ProtoStatement::CompiledBlock(x) => {
                 // The cached offset lists carry no array shape, so only the
                 // retained originals can name a foldable array.  A block
                 // reduced to its cache keeps its arrays expanded — safe,
                 // since the gather reads the same lists.
-                for s in x.original_stmts.iter() {
-                    s.collect_big_arrays(fold);
+                if let Some(h) = &x.hier {
+                    h.summary.collect_big_arrays(x, fold);
+                } else {
+                    for s in x.original_stmts.iter() {
+                        s.collect_big_arrays(fold);
+                    }
                 }
             }
             ProtoStatement::For(x) => {
@@ -2387,6 +2943,9 @@ impl ProtoStatement {
             ProtoStatement::TbMethodCall { .. } | ProtoStatement::Break => {}
             ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -2439,7 +2998,9 @@ impl ProtoStatement {
                         arg.gather_dynamic_read_ranges(ranges);
                     }
                 }
-                ProtoSystemFunctionCall::Readmemh { .. } => {}
+                ProtoSystemFunctionCall::Readmemh { filename, .. } => {
+                    filename.0.gather_dynamic_read_ranges(ranges);
+                }
                 ProtoSystemFunctionCall::Assert {
                     condition, args, ..
                 } => {
@@ -2455,7 +3016,9 @@ impl ProtoStatement {
                 // as ranges; without them only cached base+last point offsets
                 // exist (covered by the non-expanded read set), so nothing to
                 // add here.
-                if !x.original_stmts.is_empty() {
+                if let Some(h) = &x.hier {
+                    h.summary.dynamic_reads(x, ranges);
+                } else if !x.original_stmts.is_empty() {
                     for s in x.original_stmts.iter() {
                         s.gather_dynamic_read_ranges(ranges);
                     }
@@ -2478,6 +3041,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
     }
@@ -2542,6 +3108,9 @@ impl ProtoStatement {
             ProtoStatement::Break => {}
             &ProtoStatement::HierAssign(_) => {
                 unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+            }
+            &ProtoStatement::HierEvents(_) => {
+                unreachable!("template events are expanded by expand_hier_events")
             }
         }
         result
@@ -2624,6 +3193,7 @@ impl ProtoStatement {
                             elem_width: dyn_sel.elem_width,
                             window: dyn_sel.window,
                             num_elements: dyn_sel.num_elements,
+                            limit: dyn_sel.limit,
                         });
                     Statement::AssignDynamic(AssignDynamicStatement {
                         dst_base_ptr,
@@ -2700,7 +3270,13 @@ impl ProtoStatement {
                             })
                             .collect();
                         Statement::SystemFunctionCall(SystemFunctionCall::Readmemh {
-                            filename: filename.clone(),
+                            filename: filename.apply_values_ptr(
+                                ff_values_ptr,
+                                ff_len,
+                                comb_values_ptr,
+                                comb_len,
+                                use_4state,
+                            ),
                             elements: resolved,
                             width: *width,
                         })
@@ -2759,6 +3335,23 @@ impl ProtoStatement {
                         Statement::SystemFunctionCall(SystemFunctionCall::Finish)
                     }
                 },
+                ProtoStatement::CompiledBlock(x) if x.hier.is_some() => {
+                    let h = x.hier.as_ref().unwrap();
+                    Statement::HierClass(Box::new(crate::ir::hier_cells::HierClassRun {
+                        cells: Arc::clone(&h.cells),
+                        class: h.class,
+                        run: h.run,
+                        pre_ran: std::cell::Cell::new(false),
+                        partition: h.partition,
+                        ff: (ff_values_ptr as *const u8).wrapping_offset(x.ff_delta_bytes),
+                        comb: (comb_values_ptr as *const u8).wrapping_offset(x.comb_delta_bytes),
+                        bits: std::ptr::null_mut(),
+                        log_buf: std::ptr::null_mut(),
+                        ff_delta: x.ff_delta_bytes,
+                        compare_inputs: true,
+                        primed: std::cell::Cell::new(false),
+                    }))
+                }
                 ProtoStatement::CompiledBlock(x) => {
                     // Use wrapping_offset because the adjusted pointer may temporarily
                     // go before the buffer start when ff_delta_bytes is negative.
@@ -2887,7 +3480,11 @@ impl ProtoStatement {
                 ProtoStatement::Break => Statement::Break,
                 ProtoStatement::TbMethodCall { inst, method } => {
                     let method = match method {
-                        ProtoTbMethodKind::ClockNext { count, period } => {
+                        ProtoTbMethodKind::ClockNext { count, period }
+                        | ProtoTbMethodKind::ClockStart {
+                            max_cycles: count,
+                            period,
+                        } => {
                             let count = count.as_ref().map(|e| {
                                 e.apply_values_ptr(
                                     ff_values_ptr,
@@ -2906,7 +3503,14 @@ impl ProtoStatement {
                                     use_4state,
                                 )
                             });
-                            TbMethodKind::ClockNext { count, period }
+                            if matches!(method, ProtoTbMethodKind::ClockNext { .. }) {
+                                TbMethodKind::ClockNext { count, period }
+                            } else {
+                                TbMethodKind::ClockStart {
+                                    max_cycles: count,
+                                    period,
+                                }
+                            }
                         }
                         ProtoTbMethodKind::ResetAssert { clock, duration } => {
                             let duration = duration.as_ref().map(|e| {
@@ -2924,9 +3528,37 @@ impl ProtoStatement {
                             }
                         }
                         ProtoTbMethodKind::FileOpen { path, append } => TbMethodKind::FileOpen {
-                            path: path.clone(),
+                            path: path.apply_values_ptr(
+                                ff_values_ptr,
+                                ff_len,
+                                comb_values_ptr,
+                                comb_len,
+                                use_4state,
+                            ),
                             append: *append,
                         },
+                        ProtoTbMethodKind::RuntimeArg { name, op, ret } => {
+                            let bind = |x: &ProtoExpression| {
+                                x.apply_values_ptr(
+                                    ff_values_ptr,
+                                    ff_len,
+                                    comb_values_ptr,
+                                    comb_len,
+                                    use_4state,
+                                )
+                            };
+                            TbMethodKind::RuntimeArg {
+                                name: Text(bind(&name.0)),
+                                op: match op {
+                                    ProtoRuntimeArgOp::Exists => RuntimeArgOp::Exists,
+                                    ProtoRuntimeArgOp::GetInt(x) => RuntimeArgOp::GetInt(bind(x)),
+                                    ProtoRuntimeArgOp::GetString(x) => {
+                                        RuntimeArgOp::GetString(Text(bind(&x.0)))
+                                    }
+                                },
+                                ret: *ret,
+                            }
+                        }
                         ProtoTbMethodKind::FileWrite { format_str, args } => {
                             let args = args
                                 .iter()
@@ -2951,7 +3583,15 @@ impl ProtoStatement {
                             let args = args
                                 .iter()
                                 .map(|a| match a {
-                                    ProtoComponentArg::Str(s) => ComponentArg::Str(s.clone()),
+                                    ProtoComponentArg::Text(x) => {
+                                        ComponentArg::Text(x.apply_values_ptr(
+                                            ff_values_ptr,
+                                            ff_len,
+                                            comb_values_ptr,
+                                            comb_len,
+                                            use_4state,
+                                        ))
+                                    }
                                     ProtoComponentArg::Expr(e) => {
                                         ComponentArg::Expr(e.apply_values_ptr(
                                             ff_values_ptr,
@@ -2961,6 +3601,17 @@ impl ProtoStatement {
                                             use_4state,
                                         ))
                                     }
+                                    ProtoComponentArg::Ref(r) => match r.as_ref() {
+                                        ProtoComponentRef::Bound { kind, connects } => {
+                                            ComponentArg::Ref {
+                                                kind: *kind,
+                                                connects: connects.clone(),
+                                            }
+                                        }
+                                        ProtoComponentRef::Unbound { .. } => unreachable!(
+                                            "component references are bound during IR assembly"
+                                        ),
+                                    },
                                 })
                                 .collect();
                             TbMethodKind::Component {
@@ -3046,6 +3697,9 @@ impl ProtoStatement {
                 }
                 &ProtoStatement::HierAssign(_) => {
                     unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
+                }
+                &ProtoStatement::HierEvents(_) => {
+                    unreachable!("template events are expanded by expand_hier_events")
                 }
             }
         }
@@ -3333,7 +3987,7 @@ pub struct ProtoAssignStatement {
     pub dst: VarOffset,
     pub dst_width: usize,
     pub select: Option<(usize, usize)>,
-    pub dynamic_select: Option<ProtoDynamicBitSelect>,
+    pub dynamic_select: Option<Box<ProtoDynamicBitSelect>>,
     pub rhs_select: Option<(usize, usize)>,
     pub expr: ProtoExpression,
     /// Canonical (current) byte offset for FF variables.
@@ -3408,7 +4062,11 @@ impl std::hash::Hash for ProtoAssignStatement {
         dynamic_select.hash(state);
         rhs_select.hash(state);
         expr.hash(state);
-        dst_ff_current_offset.hash(state);
+        // Only an FF destination has a current slot; a comb one keeps a stale
+        // value through relocation.
+        if dst.is_ff() {
+            dst_ff_current_offset.hash(state);
+        }
     }
 }
 
@@ -3490,6 +4148,7 @@ impl ProtoAssignStatement {
                     elem_width: dyn_sel.elem_width,
                     window: dyn_sel.window,
                     num_elements: dyn_sel.num_elements,
+                    limit: dyn_sel.limit,
                 });
 
             // FF write log offset = canonical current byte offset.
@@ -3538,7 +4197,7 @@ pub struct IfStatement {
 }
 
 impl IfStatement {
-    pub fn eval_step(&self, mask_cache: &mut MaskCache) -> ControlFlow {
+    pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) -> ControlFlow {
         let cond = self
             .cond
             .as_ref()
@@ -3546,13 +4205,13 @@ impl IfStatement {
 
         if cond {
             for x in &self.true_side {
-                if x.eval_step(mask_cache) == ControlFlow::Break {
+                if x.eval_step(mask_cache, status) == ControlFlow::Break {
                     return ControlFlow::Break;
                 }
             }
         } else {
             for x in &self.false_side {
-                if x.eval_step(mask_cache) == ControlFlow::Break {
+                if x.eval_step(mask_cache, status) == ControlFlow::Break {
                     return ControlFlow::Break;
                 }
             }
@@ -3580,10 +4239,10 @@ fn value_is_true(v: &Value) -> bool {
     match v {
         Value::U64(x) => (x.payload & !x.mask_xz) != 0,
         Value::BigUint(x) => {
-            use veryl_analyzer::value::biguint_to_u128;
-            let payload = biguint_to_u128(&x.payload);
-            let mask_xz = biguint_to_u128(&x.mask_xz);
-            (payload & !mask_xz) != 0
+            let mut masks = x.mask_xz.iter_u64_digits();
+            x.payload
+                .iter_u64_digits()
+                .any(|digit| digit & !masks.next().unwrap_or(0) != 0)
         }
     }
 }
@@ -3604,11 +4263,11 @@ pub struct CaseArm {
 }
 
 impl CaseStatement {
-    pub fn eval_step(&self, mask_cache: &mut MaskCache) -> ControlFlow {
+    pub fn eval_step(&self, mask_cache: &mut MaskCache, status: &mut SimStatus) -> ControlFlow {
         for arm in &self.arms {
             if value_is_true(&arm.cond.eval(mask_cache)) {
                 for x in &arm.body {
-                    if x.eval_step(mask_cache) == ControlFlow::Break {
+                    if x.eval_step(mask_cache, status) == ControlFlow::Break {
                         return ControlFlow::Break;
                     }
                 }
@@ -3616,7 +4275,7 @@ impl CaseStatement {
             }
         }
         for x in &self.default {
-            if x.eval_step(mask_cache) == ControlFlow::Break {
+            if x.eval_step(mask_cache, status) == ControlFlow::Break {
                 return ControlFlow::Break;
             }
         }
@@ -3750,40 +4409,20 @@ fn extract_display_args(
     context: &mut Context,
     inputs: &[SystemFunctionInput],
 ) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
-    let mut format_str = String::new();
-    let mut exprs = Vec::new();
-    let mut iter = inputs.iter();
-    let mut has_format = false;
-
-    // Check if the first argument is a string literal
-    if let Some(first) = iter.next() {
-        if is_string_literal(&first.0) {
-            has_format = true;
-            format_str = extract_string_value(&first.0)
-                .ok_or_else(|| SimulatorError::unsupported_description(&first.0.token_range()))?;
-        } else {
-            // Not a string literal; treat as expression argument
-            let proto: ProtoExpression = Conv::conv(context, &first.0)?;
-            exprs.push(proto);
-        }
-    }
-
-    for input in iter {
-        // A `string` exists only at elaboration and has no simulator variable
-        // behind it, so its bytes are taken here. Converting it as a variable
-        // reference looks for a `VariableMeta` that was never created.
-        let proto = if let Some(x) = string_arg_expression(&input.0) {
-            x
-        } else {
-            Conv::conv(context, &input.0)?
-        };
-        exprs.push(proto);
-    }
+    // A leading string literal is the format string.
+    let (mut format_str, args) = match inputs.first() {
+        Some(first) if is_string_literal(&first.0) => (
+            extract_string_value(&first.0)
+                .ok_or_else(|| SimulatorError::unsupported_description(&first.0.token_range()))?,
+            &inputs[1..],
+        ),
+        _ => (String::new(), inputs),
+    };
 
     // Without a format string every argument prints in its default format,
     // which for a `string` is its text, not the hex of its bytes.
-    if !has_format && inputs.iter().any(|x| x.0.comptime().r#type.is_string()) {
-        format_str = inputs
+    if args.len() == inputs.len() && args.iter().any(|x| x.0.comptime().r#type.is_string()) {
+        format_str = args
             .iter()
             .map(|x| {
                 if x.0.comptime().r#type.is_string() {
@@ -3794,6 +4433,58 @@ fn extract_display_args(
             })
             .collect::<Vec<_>>()
             .join(" ");
+    }
+
+    conv_format_args(context, format_str, args)
+}
+
+/// `$sformatf`/`$sformat`'s arguments as `(format string, argument
+/// expressions)`: unlike `$display`, the first argument is always the
+/// format string, which must be a constant.
+pub(crate) fn extract_format_args(
+    context: &mut Context,
+    inputs: &[SystemFunctionInput],
+    token: &TokenRange,
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
+    let Some(first) = inputs.first() else {
+        return Err(SimulatorError::unsupported_description(token));
+    };
+    let format_str = if is_string_literal(&first.0) {
+        extract_string_value(&first.0)
+    } else {
+        None
+    }
+    .ok_or_else(|| SimulatorError::unsupported_description(&first.0.token_range()))?;
+    conv_format_args(context, format_str, &inputs[1..])
+}
+
+fn conv_format_args(
+    context: &mut Context,
+    mut format_str: String,
+    args: &[SystemFunctionInput],
+) -> Result<(String, Vec<ProtoExpression>), SimulatorError> {
+    let specs = string_type_utils::format_arg_specs(&format_str, args.len());
+    let mut exprs = Vec::new();
+    // Whether each argument is a handle (printed by its text).
+    let mut handle_args = Vec::new();
+    for (input, spec) in args.iter().zip(&specs) {
+        // A `string` constant has no simulator variable behind it, so its
+        // bytes are taken here. A runtime `string` printed by `%s` passes its
+        // handle; under any other conversion it prints the bytes of its text.
+        let (proto, is_handle) = if let Some(x) = string_arg_expression(&input.0) {
+            (x, false)
+        } else if string_type_utils::is_expr(&input.0) && matches!(spec, Some('s' | 'S')) {
+            let r#type = input.0.comptime().r#type.clone();
+            (ProtoExpression::conv_for(context, &input.0, &r#type)?, true)
+        } else {
+            (Conv::conv(context, &input.0)?, false)
+        };
+        exprs.push(proto);
+        handle_args.push(is_handle);
+    }
+
+    if handle_args.iter().any(|x| *x) {
+        format_str = string_type_utils::mark_handle_specs(&format_str, &handle_args);
     }
 
     Ok((format_str, exprs))
@@ -3847,13 +4538,6 @@ fn extract_string_value(expr: &air::Expression) -> Option<String> {
         return veryl_analyzer::value::byte_value_to_string(value);
     }
     None
-}
-
-/// Strips exactly the delimiting quotes of a string-literal token (one
-/// leading, one trailing); quote characters inside the content survive.
-fn strip_string_quotes(s: &str) -> &str {
-    let s = s.strip_prefix('"').unwrap_or(s);
-    s.strip_suffix('"').unwrap_or(s)
 }
 
 impl Conv<&air::Statement> for Vec<ProtoStatement> {
@@ -3947,10 +4631,10 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     )]
                 }
                 SystemFunctionKind::Readmemh(input, output) => {
-                    let raw = extract_string_value(&input.0).ok_or_else(|| {
-                        SimulatorError::unsupported_description(&x.comptime.token)
-                    })?;
-                    let filename = raw.trim_matches('"').to_string();
+                    let filename =
+                        string_type_utils::conv_text(context, &input.0)?.ok_or_else(|| {
+                            SimulatorError::unsupported_description(&x.comptime.token)
+                        })?;
                     let call = match output {
                         // Left for `resolve_hier_refs` (see the `hier` field).
                         air::SystemFunctionOutput::Hier(hier) => {
@@ -4000,6 +4684,29 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                         ProtoSystemFunctionCall::Finish,
                     )]
                 }
+                // `$sformat(dst, ...)` is `dst = $sformatf(...)`.
+                SystemFunctionKind::Sformat(air::SystemFunctionOutput::Local(dst), inputs)
+                    if dst.len() == 1 =>
+                {
+                    let dst = dst[0].clone();
+                    let mut comptime = x.comptime.clone();
+                    comptime.r#type = air::Type::new(TypeKind::String);
+                    let call = air::SystemFunctionCall {
+                        kind: SystemFunctionKind::Sformatf(inputs.clone()),
+                        comptime,
+                    };
+                    let width = dst.total_width(&mut context.scope().analyzer_context);
+                    let assign = air::AssignStatement {
+                        dst: vec![dst],
+                        hier_dst: None,
+                        width,
+                        expr: air::Expression::Term(Box::new(air::Factor::SystemFunctionCall(
+                            call,
+                        ))),
+                        token: x.comptime.token,
+                    };
+                    Conv::conv(context, &assign)?
+                }
                 _ => {
                     return Err(SimulatorError::unsupported_description(&x.comptime.token));
                 }
@@ -4031,7 +4738,11 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     }
                 };
                 let method = match &x.method {
-                    air::TbMethod::ClockNext { count, period } => {
+                    air::TbMethod::ClockNext { count, period }
+                    | air::TbMethod::ClockStart {
+                        max_cycles: count,
+                        period,
+                    } => {
                         let count = if let Some(expr) = count {
                             Some(Conv::conv(context, expr)?)
                         } else {
@@ -4042,7 +4753,14 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                         } else {
                             None
                         };
-                        ProtoTbMethodKind::ClockNext { count, period }
+                        if matches!(x.method, air::TbMethod::ClockNext { .. }) {
+                            ProtoTbMethodKind::ClockNext { count, period }
+                        } else {
+                            ProtoTbMethodKind::ClockStart {
+                                max_cycles: count,
+                                period,
+                            }
+                        }
                     }
                     air::TbMethod::ResetAssert { clock, duration } => {
                         let duration = if let Some(expr) = duration {
@@ -4056,12 +4774,10 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                         }
                     }
                     air::TbMethod::FileOpen { name, append } => {
-                        let path = extract_string_value(&name.0)
-                            .ok_or_else(|| {
+                        let path =
+                            string_type_utils::conv_text(context, &name.0)?.ok_or_else(|| {
                                 SimulatorError::unsupported_description(&name.0.token_range())
-                            })?
-                            .trim_matches('"')
-                            .to_string();
+                            })?;
                         ProtoTbMethodKind::FileOpen {
                             path,
                             append: *append,
@@ -4079,14 +4795,18 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     air::TbMethod::Component { method, args } => {
                         let args = args
                             .iter()
-                            .map(|a| {
-                                if is_string_literal(&a.0)
-                                    && let Some(s) = extract_string_value(&a.0)
-                                {
-                                    Ok(ProtoComponentArg::Str(strip_string_quotes(&s).to_string()))
-                                } else {
-                                    let expr: ProtoExpression = Conv::conv(context, &a.0)?;
-                                    Ok(ProtoComponentArg::Expr(expr))
+                            .map(|a| match a {
+                                air::ComponentArg::Ref(r) => Ok(ProtoComponentArg::Ref(Box::new(
+                                    conv_component_ref(context, r)?,
+                                ))),
+                                air::ComponentArg::Value(a) => {
+                                    if let Some(text) = string_type_utils::conv_text(context, &a.0)?
+                                    {
+                                        Ok(ProtoComponentArg::Text(text))
+                                    } else {
+                                        let expr: ProtoExpression = Conv::conv(context, &a.0)?;
+                                        Ok(ProtoComponentArg::Expr(expr))
+                                    }
                                 }
                             })
                             .collect::<Result<Vec<_>, SimulatorError>>()?;
@@ -4143,6 +4863,39 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                             signed: *signed,
                             four_state: *four_state,
                             capacity: *capacity,
+                            ret: tb_ret,
+                        }
+                    }
+                    air::TbMethod::RuntimeArg { name, op } => {
+                        let text = |context: &mut Context, x: &air::Expression| {
+                            string_type_utils::conv_text(context, x)?.ok_or_else(|| {
+                                SimulatorError::unsupported_description(&x.token_range())
+                            })
+                        };
+                        let name = text(context, name)?;
+                        let op = match op {
+                            air::RuntimeArgOp::Exists => ProtoRuntimeArgOp::Exists,
+                            air::RuntimeArgOp::GetInt { default } => {
+                                ProtoRuntimeArgOp::GetInt(Conv::conv(context, default)?)
+                            }
+                            air::RuntimeArgOp::GetString { default } => {
+                                // The text, whose length is known only at run
+                                // time, lands in a `string` as its handle;
+                                // bits of it would need that length.
+                                if let Some(dst) = &x.ret
+                                    && !string_type_utils::is_var(context, &dst.id)
+                                {
+                                    return Err(SimulatorError::unsupported_string_operation(
+                                        "a bit operation",
+                                        &dst.token,
+                                    ));
+                                }
+                                ProtoRuntimeArgOp::GetString(text(context, default)?)
+                            }
+                        };
+                        ProtoTbMethodKind::RuntimeArg {
+                            name,
+                            op,
                             ret: tb_ret,
                         }
                     }
@@ -4226,7 +4979,7 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     },
                 };
 
-                vec![ProtoStatement::For(ProtoForStatement {
+                vec![ProtoStatement::For(Box::new(ProtoForStatement {
                     var_offset,
                     var_width,
                     var_native_bytes,
@@ -4234,7 +4987,7 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
                     range,
                     body,
                     token: x.token,
-                })]
+                }))]
             }
             air::Statement::Unsupported(token) => {
                 return Err(SimulatorError::unsupported_description(token));
@@ -4257,12 +5010,51 @@ impl Conv<&air::Statement> for Vec<ProtoStatement> {
 impl Conv<&air::AssignStatement> for Vec<ProtoStatement> {
     fn conv(context: &mut Context, src: &air::AssignStatement) -> Result<Self, SimulatorError> {
         let mut result = conv_assign_statements(context, src)?;
+        if context.in_initial {
+            append_ff_next_copies(context.scope(), &mut result);
+        }
         result.append(&mut context.comb_ff_mirror);
         Ok(result)
     }
 }
 
 fn conv_assign_statements(
+    context: &mut Context,
+    src: &air::AssignStatement,
+) -> Result<Vec<ProtoStatement>, SimulatorError> {
+    let [dst] = src.dst.as_slice() else {
+        return conv_assign_statements_inner(context, src);
+    };
+    if !string_type_utils::is_var(context, &dst.id) {
+        // A non-string destination reads a string as bits.
+        return conv_assign_statements_inner(context, src);
+    }
+
+    // A runtime `string` destination stores the handle of the string it is
+    // given (the analyzer rejects anything else).
+    string_type_utils::check_dst(
+        &dst.comptime.r#type,
+        &dst.select,
+        "a bit operation",
+        &dst.token,
+    )?;
+    if remaining_array_shape(context, &dst.id, &dst.index).is_none() {
+        let expr = ProtoExpression::conv_for(context, &src.expr, &dst.comptime.r#type)?;
+        return Ok(vec![ProtoStatement::conv_local_assignment(
+            context,
+            src,
+            dst,
+            Some(expr),
+        )?]);
+    }
+    // A whole array of `string`s, copied element by element.
+    let mut x = src.clone();
+    x.expr = string_type_utils::to_handle_expr(context, &src.expr)?;
+    x.width = Some(crate::string_pool::HANDLE_WIDTH);
+    conv_assign_statements_inner(context, &x)
+}
+
+fn conv_assign_statements_inner(
     context: &mut Context,
     src: &air::AssignStatement,
 ) -> Result<Vec<ProtoStatement>, SimulatorError> {
@@ -4276,7 +5068,8 @@ fn conv_assign_statements(
             let dst0 = &src.dst[0];
             if let Some(dst_shape) = remaining_array_shape(context, &dst0.id, &dst0.index) {
                 let total: usize = dst_shape.iter().map(|d| d.unwrap_or(1)).product();
-                if let Some(elements) = super::expression::array_slice_elements(context, &src.expr)?
+                if let Some(elements) =
+                    super::expression::array_slice_elements(context, &src.expr, None)?
                 {
                     if elements.len() != total {
                         return Err(SimulatorError::unsupported_description(&src.token));
@@ -4296,9 +5089,6 @@ fn conv_assign_statements(
                         let assign =
                             ProtoStatement::conv_local_assignment(context, src, &dst, Some(expr))?;
                         result.push(assign);
-                    }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
                     }
                     return Ok(result);
                 }
@@ -4332,9 +5122,6 @@ fn conv_assign_statements(
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
                     }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
-                    }
                     return Ok(result);
                 }
 
@@ -4365,9 +5152,6 @@ fn conv_assign_statements(
                         };
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
-                    }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
                     }
                     return Ok(result);
                 }
@@ -4402,9 +5186,6 @@ fn conv_assign_statements(
                         };
                         let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                         result.push(ProtoStatement::Assign(proto));
-                    }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
                     }
                     return Ok(result);
                 }
@@ -4480,9 +5261,6 @@ fn conv_assign_statements(
                             token: src.token,
                         }));
                     }
-                    if in_initial {
-                        append_ff_next_copies(&mut result);
-                    }
                     return Ok(result);
                 }
             }
@@ -4502,6 +5280,7 @@ fn conv_assign_statements(
                 &mut scope.analyzer_context,
                 Some(&dst_type.array),
                 Some(dst_type.width()),
+                dst_type.kind.width().unwrap_or(1),
                 &mut expr_clone,
             )
             .unwrap()
@@ -4525,19 +5304,12 @@ fn conv_assign_statements(
                 let proto: ProtoAssignStatement = Conv::conv(context, &element_assign)?;
                 result.push(ProtoStatement::Assign(proto));
             }
-            if in_initial {
-                append_ff_next_copies(&mut result);
-            }
             return Ok(result);
         }
 
         if src.dst.len() <= 1 {
             let stmt: ProtoStatement = Conv::conv(context, src)?;
-            let mut result = vec![stmt];
-            if in_initial {
-                append_ff_next_copies(&mut result);
-            }
-            return Ok(result);
+            return Ok(vec![stmt]);
         }
 
         // Each destination takes a window of its type's width, which for a
@@ -4649,7 +5421,7 @@ fn conv_assign_statements(
                     dst: dst_var,
                     dst_width,
                     select,
-                    dynamic_select,
+                    dynamic_select: dynamic_select.map(Box::new),
                     rhs_select,
                     expr: dst_expr,
                     dst_ff_current_offset: element.current_offset(),
@@ -4679,24 +5451,22 @@ fn conv_assign_statements(
 
                 let index_proto = build_linear_index_expr(context, &array_shape, &dst.index)?;
 
-                result.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                    dst_base,
-                    dst_stride: stride,
-                    dst_num_elements: num_elements,
-                    dst_index_expr: index_proto,
-                    dst_width,
-                    select,
-                    dynamic_select,
-                    rhs_select,
-                    expr: dst_expr,
-                    dst_ff_current_base_offset: base_current,
-                    comb_direct,
-                }));
+                result.push(ProtoStatement::AssignDynamic(Box::new(
+                    ProtoAssignDynamicStatement {
+                        dst_base,
+                        dst_stride: stride,
+                        dst_num_elements: num_elements,
+                        dst_index_expr: index_proto,
+                        dst_width,
+                        select,
+                        dynamic_select: dynamic_select.map(Box::new),
+                        rhs_select,
+                        expr: dst_expr,
+                        dst_ff_current_base_offset: base_current,
+                        comb_direct,
+                    },
+                )));
             }
-        }
-
-        if in_initial {
-            append_ff_next_copies(&mut result);
         }
         Ok(result)
     }
@@ -4809,31 +5579,31 @@ fn emit_ff_log(
     }
 }
 
-/// Duplicate FF assigns in initial blocks to also write the `next`
-/// slot so the value persists across ff_swap (same pattern as
-/// $readmemh dual write).
-fn append_ff_next_copies(stmts: &mut Vec<ProtoStatement>) {
+/// Initial writes mirror to a distinct next slot only when the layout has one.
+fn append_ff_next_copies(
+    scope: &mut super::context::ScopeContext,
+    stmts: &mut Vec<ProtoStatement>,
+) {
     let mut extras = Vec::new();
     for s in stmts.iter() {
         match s {
             ProtoStatement::Assign(a) if a.dst.is_ff() => {
-                // FF layout: [current][next] contiguously, each calc_native_bytes wide.
-                // next_offset = current_offset + native_bytes.
-                let nb = calc_native_bytes(a.dst_width) as isize;
-                let next_offset = a.dst_ff_current_offset + nb;
-                extras.push(ProtoStatement::Assign(ProtoAssignStatement {
-                    dst: VarOffset::Ff(next_offset),
-                    ..a.clone()
-                }));
+                if let Some(offset) = scope.ff_shadow_offset(a.dst_ff_current_offset) {
+                    extras.push(ProtoStatement::Assign(ProtoAssignStatement {
+                        dst: VarOffset::Ff(offset),
+                        ..a.clone()
+                    }));
+                }
             }
             ProtoStatement::AssignDynamic(a) if a.dst_base.is_ff() => {
-                // For dynamic index FF: base_next = base_current + native_bytes
-                let nb = calc_native_bytes(a.dst_width) as isize;
-                let next_base = a.dst_ff_current_base_offset + nb;
-                extras.push(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                    dst_base: VarOffset::Ff(next_base),
-                    ..a.clone()
-                }));
+                if let Some(offset) = scope.ff_shadow_offset(a.dst_ff_current_base_offset) {
+                    extras.push(ProtoStatement::AssignDynamic(Box::new(
+                        ProtoAssignDynamicStatement {
+                            dst_base: VarOffset::Ff(offset),
+                            ..(**a).clone()
+                        },
+                    )));
+                }
             }
             _ => {}
         }
@@ -5012,18 +5782,19 @@ impl Conv<&air::AssignStatement> for ProtoStatement {
         // A child-instance destination has no offset yet — the instance tree is
         // not assembled at conv time — so it travels as a path.
         if let Some(hier) = &src.hier_dst {
-            if hier.comptime.r#type.is_string() {
-                return Err(SimulatorError::unsupported_string(
-                    "a hierarchical reference",
-                    &hier.token,
-                ));
-            }
+            string_type_utils::check_dst(
+                &hier.comptime.r#type,
+                &hier.select,
+                "a hierarchical reference",
+                &hier.token,
+            )?;
             // An array literal is lowered per element against the destination's
             // shape, which a hierarchical path does not carry at conv time.
             if matches!(src.expr, air::Expression::ArrayLiteral(..)) {
                 return Err(SimulatorError::unsupported_description(&hier.token));
             }
-            let expr = ProtoExpression::conv(context, &src.expr)?;
+            // A child's `string` takes the handle of the text it is given.
+            let expr = ProtoExpression::conv_for(context, &src.expr, &hier.comptime.r#type)?;
             return Ok(ProtoStatement::HierAssign(Box::new(ProtoHierAssign {
                 inst_path: hier.inst_path.clone(),
                 var_path: hier.var_path.clone(),
@@ -5082,7 +5853,7 @@ impl ProtoStatement {
                 dst: offset,
                 dst_width: meta.width,
                 select: None,
-                dynamic_select: Some(dynamic_select),
+                dynamic_select: Some(Box::new(dynamic_select)),
                 rhs_select: None,
                 expr,
                 dst_ff_current_offset: element.current_offset(),
@@ -5139,9 +5910,10 @@ impl ProtoStatement {
         // interpreter's `Value::assign` masks to the width on its own, but the
         // compiling backends shift by the window's position, which wraps once
         // it passes the register and lands on bits that do exist.
+        let top = dst.select.2.map_or(dst_width, |limit| limit.min(dst_width));
         let select = match select {
-            Some((beg, end)) if beg >= dst_width => {
-                let Some(clipped) = clip_select_to_width(beg, end, dst_width) else {
+            Some((beg, end)) if beg >= top => {
+                let Some(clipped) = clip_select_to_width(beg, end, top) else {
                     return Ok(ProtoStatement::SequentialBlock(Vec::new()));
                 };
                 Some(clipped)
@@ -5209,7 +5981,7 @@ impl ProtoStatement {
                         dst: VarOffset::Ff(next_offset),
                         dst_width,
                         select,
-                        dynamic_select: dynamic_select.clone(),
+                        dynamic_select: dynamic_select.clone().map(Box::new),
                         rhs_select: None,
                         expr: expr.clone(),
                         dst_ff_current_offset: current_offset,
@@ -5222,7 +5994,7 @@ impl ProtoStatement {
                 dst,
                 dst_width,
                 select,
-                dynamic_select,
+                dynamic_select: dynamic_select.map(Box::new),
                 rhs_select: None,
                 expr,
                 dst_ff_current_offset: current_offset,
@@ -5264,19 +6036,21 @@ impl ProtoStatement {
                 dst_width,
             );
 
-            Ok(ProtoStatement::AssignDynamic(ProtoAssignDynamicStatement {
-                dst_base,
-                dst_stride: stride,
-                dst_num_elements: num_elements,
-                dst_index_expr: index_proto,
-                dst_width,
-                select,
-                dynamic_select,
-                rhs_select: None,
-                expr,
-                dst_ff_current_base_offset: base_current,
-                comb_direct,
-            }))
+            Ok(ProtoStatement::AssignDynamic(Box::new(
+                ProtoAssignDynamicStatement {
+                    dst_base,
+                    dst_stride: stride,
+                    dst_num_elements: num_elements,
+                    dst_index_expr: index_proto,
+                    dst_width,
+                    select,
+                    dynamic_select: dynamic_select.map(Box::new),
+                    rhs_select: None,
+                    expr,
+                    dst_ff_current_base_offset: base_current,
+                    comb_direct,
+                },
+            )))
         }
     }
 }
@@ -5303,10 +6077,18 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             index_is_absolute_bits,
         ) = {
             let scope = context.scope();
-            let meta = scope.variable_meta.get(&id).unwrap();
+            let unsupported = || SimulatorError::unsupported_description(&dst.token);
+            let meta = scope.variable_meta.get(&id).ok_or_else(unsupported)?;
 
-            let index = dst.index.eval_value(&mut scope.analyzer_context).unwrap();
-            let index = meta.r#type.array.calc_index(&index).unwrap();
+            let index = dst
+                .index
+                .eval_value(&mut scope.analyzer_context)
+                .ok_or_else(unsupported)?;
+            let index = meta
+                .r#type
+                .array
+                .calc_index(&index)
+                .ok_or_else(unsupported)?;
 
             let need_dynamic = crate::ir::expression::packed_select_needs_dynamic(
                 &dst.select,
@@ -5381,7 +6163,7 @@ impl Conv<&air::AssignStatement> for ProtoAssignStatement {
             dst: dst_var,
             dst_width,
             select,
-            dynamic_select,
+            dynamic_select: dynamic_select.map(Box::new),
             rhs_select: None,
             expr,
             dst_ff_current_offset: current_offset,
@@ -5455,18 +6237,17 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
         let mut result = Vec::new();
 
         // Clone to avoid borrow conflict with context
+        let unsupported = || SimulatorError::unsupported_description(&src.comptime.token);
         let func = context
             .scope()
             .analyzer_context
             .functions
             .get(&src.id)
-            .unwrap()
+            .ok_or_else(unsupported)?
             .clone();
-        let body = if let Some(ref idx) = src.index {
-            func.get_function(idx).unwrap()
-        } else {
-            func.get_function(&[]).unwrap()
-        };
+        let body = func
+            .get_function(src.index.as_deref().unwrap_or(&[]))
+            .ok_or_else(unsupported)?;
 
         for (var_path, expr) in &src.inputs {
             let arg_var_id = body.arg_map.get(var_path).unwrap();
@@ -5482,6 +6263,7 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                     &mut context.scope().analyzer_context,
                     Some(&arg_meta.r#type.array),
                     Some(arg_meta.r#type.width()),
+                    arg_meta.r#type.kind.width().unwrap_or(1),
                     &mut expr,
                 )
                 .map_err(|_| SimulatorError::unsupported_description(&src.comptime.token))?
@@ -5530,7 +6312,8 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
             }
 
             if let Some(arg_meta) = arg_meta_clone.as_ref()
-                && let Some(elements) = super::expression::array_slice_elements(context, expr)?
+                && let Some(elements) =
+                    super::expression::array_slice_elements(context, expr, None)?
             {
                 if elements.len() != arg_meta.elements.len() {
                     return Err(SimulatorError::unsupported_description(&src.comptime.token));
@@ -5555,7 +6338,8 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
 
             // Array argument fed by a const array (`f(pk::TBL)`).
             if let Some(arg_meta) = arg_meta_clone.as_ref()
-                && let Some(exprs) = const_array_element_exprs(expr, arg_meta.elements.len())
+                && let Some(exprs) =
+                    const_array_element_exprs(context, expr, None, arg_meta.elements.len())?
             {
                 for (arg_element, expr) in arg_meta.elements.iter().zip(exprs) {
                     result.push(ProtoStatement::Assign(ProtoAssignStatement {
@@ -5632,7 +6416,11 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                 }
             }
 
-            let mut proto_expr: ProtoExpression = Conv::conv(context, expr)?;
+            // A `string` argument takes the handle of the text it is given.
+            let mut proto_expr: ProtoExpression = match &arg_meta_clone {
+                Some(meta) => ProtoExpression::conv_for(context, expr, &meta.r#type)?,
+                None => Conv::conv(context, expr)?,
+            };
             let scope = context.scope();
             let meta = scope.variable_meta.get(arg_var_id).unwrap();
             let element = &meta.elements[0];
@@ -5688,6 +6476,13 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
             for dst in destinations {
                 let scope = context.scope();
                 let dst_meta = scope.variable_meta.get(&dst.id).unwrap();
+                let dst_is_string = dst_meta.r#type.is_string();
+                string_type_utils::check_dst(
+                    &dst_meta.r#type,
+                    &dst.select,
+                    "a bit operation",
+                    &dst.token,
+                )?;
                 // An array output binds a whole array or a constant partial
                 // index (`o` / `o[i]`).
                 let (first, last) = dst
@@ -5716,6 +6511,25 @@ impl Conv<&FunctionCall> for Vec<ProtoStatement> {
                             width: arg_meta.width,
                             signed: false,
                         },
+                    };
+                    // A `string` argument's handle moves into a `string`; a
+                    // non-string reads it as the bytes of its text, at the
+                    // width of the function's longest text for it.
+                    let arg_expr = if arg_meta.r#type.is_string() {
+                        string_type_utils::cast(
+                            arg_expr,
+                            arg_meta.string_width,
+                            dst_is_string,
+                            "a bit operation",
+                            &dst.token,
+                            // No context of its own: the bytes' width.
+                            ExpressionContext {
+                                width: 0,
+                                signed: false,
+                            },
+                        )?
+                    } else {
+                        arg_expr
                     };
 
                     // Same slot choice as an assignment statement: a
@@ -6175,4 +6989,72 @@ mod display_format_tests {
         assert_eq!(out.chars().count(), MAX_FIELD_WIDTH + 2);
         assert!(out.ends_with("7|9"), "{:?}", &out[out.len() - 8..]);
     }
+}
+
+/// Lowers a reference argument, describing each member for `port_desc`.
+fn conv_component_ref(
+    context: &mut Context,
+    r: &air::ComponentRef,
+) -> Result<ProtoComponentRef, SimulatorError> {
+    use veryl_component_sys::{PortDesc, PortDescDir};
+
+    let (kind, interface, modport) = match &r.modport {
+        Some((interface, modport)) => (
+            veryl_component_sys::VRL_REF_MODPORT,
+            interface.clone(),
+            modport.to_string(),
+        ),
+        None => (
+            veryl_component_sys::VRL_REF_SIGNAL,
+            String::new(),
+            String::new(),
+        ),
+    };
+    let mut members = Vec::with_capacity(r.members.len());
+    for m in &r.members {
+        let expr: ProtoExpression = Conv::conv(context, &m.expr)?;
+        let (dir, event_var) = match &m.role {
+            air::ComponentRefRole::Input => (PortDescDir::Input, None),
+            air::ComponentRefRole::Output(_) => (PortDescDir::Output, None),
+            air::ComponentRefRole::Clock(id, element) => {
+                (PortDescDir::Clock, Some((*id, *element)))
+            }
+            air::ComponentRefRole::Reset(id, element) => {
+                (PortDescDir::Reset, Some((*id, *element)))
+            }
+        };
+        // The component writes an output back into the storage `expr` reads.
+        if dir == PortDescDir::Output
+            && !matches!(
+                expr,
+                ProtoExpression::Variable {
+                    select: None,
+                    dynamic_select: None,
+                    ..
+                }
+            )
+        {
+            return Err(SimulatorError::unsupported_description(&m.token));
+        }
+        members.push(ProtoComponentRefMember {
+            expr,
+            event_var,
+            desc: PortDesc {
+                dir,
+                width: m.width,
+                dims: m.dims.clone(),
+                unpacked_dims: vec![],
+                path: m.path.clone(),
+                member: m.member.map(|x| x.to_string()).unwrap_or_default(),
+                interface: interface.clone(),
+                modport: modport.clone(),
+            },
+        });
+    }
+    let token = r.members.first().map(|m| m.token).unwrap_or_default();
+    Ok(ProtoComponentRef::Unbound {
+        kind,
+        members,
+        token,
+    })
 }

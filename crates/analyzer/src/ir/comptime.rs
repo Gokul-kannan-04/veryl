@@ -1,6 +1,7 @@
 use crate::analyzer_error::{AnalyzerError, InvalidSelectKind};
 use crate::conv::Context;
 use crate::conv::utils::get_component;
+use crate::ir::select_range::part_select_out_of_range;
 use crate::ir::{
     Component, Expression, Factor, IrResult, Op, Shape, ShapeRef, Signature, VarIndex, VarPath,
     VarSelect, VarSelectOp,
@@ -10,6 +11,7 @@ use crate::literal::TypeLiteral;
 use crate::symbol::ClockDomain;
 use crate::symbol::{Direction, SymbolId};
 use crate::value::Value;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 use veryl_parser::resource_table::StrId;
@@ -44,6 +46,58 @@ pub struct MemberSelectDomain {
 }
 
 impl PartSelectPath {
+    /// Enum type selected by a member-relative `select` before rebasing onto
+    /// the base variable. Returns `Some` on reads landing on a whole enum
+    /// member (`s.e`, `s[0].e`) or a single element of a packed enum array
+    /// member (`s.arr[0]`, `s[0].arr[1]`), and `None` for bit/range selects.
+    pub fn selected_enum_read(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() || select.1.is_some() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        if select.0.len() == prefix_dims {
+            Some(member.r#type.clone())
+        } else if select.0.len() == total_dims {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
+    /// Scalar enum type targeted by an assignment destination's member-relative
+    /// `select` before rebasing onto the base variable. Returns `Some` when the
+    /// assignment targets a scalar enum member (`s.e`, `s[0].e`, `s.e[0]`) or a
+    /// single element of a packed enum array member (`s.arr[0]`, `s[0].arr[1]`,
+    /// `s.arr[0][0]`), and `None` when writing a packed enum array as a vector.
+    pub fn selected_enum_write(&self, select: &VarSelect) -> Option<Type> {
+        let (member, prefix) = self.part_select.split_last()?;
+        if !member.r#type.is_enum() {
+            return None;
+        }
+        let prefix_dims: usize =
+            self.base.width.dims() + prefix.iter().map(|p| p.r#type.width.dims()).sum::<usize>();
+        let total_dims = prefix_dims + member.r#type.width.dims();
+        let targets_scalar = if member.r#type.width.is_empty() {
+            select.0.len() >= prefix_dims
+        } else if select.1.is_some() {
+            select.0.len() > total_dims
+        } else {
+            select.0.len() >= total_dims
+        };
+        if targets_scalar {
+            let mut elem = member.r#type.clone();
+            elem.set_concrete_width(Shape::default());
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn to_base_select_with_domain(
         &self,
         context: &mut Context,
@@ -81,11 +135,19 @@ impl PartSelectPath {
 
         let mut consumed_dims = 0;
         let mut containing_part = None;
+        let last = self.part_select.len();
         for (part, r#type) in std::iter::once(&self.base)
             .chain(self.part_select.iter().map(|part| &part.r#type))
             .enumerate()
         {
-            consumed_dims += r#type.width.dims();
+            let selects_below_member = part == last
+                && select.0.len().saturating_sub(consumed_dims) > r#type.width.dims()
+                && (r#type.is_struct_union() || r#type.is_enum());
+            consumed_dims += if selects_below_member {
+                member_select_type(r#type).width.dims()
+            } else {
+                r#type.width.dims()
+            };
             if prefix_len < consumed_dims {
                 containing_part = Some(part);
                 break;
@@ -98,7 +160,7 @@ impl PartSelectPath {
             path: self.path.clone(),
             part_select: self.part_select[..containing_part].to_vec(),
         };
-        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None);
+        let prefix_select = VarSelect(coordinates[..prefix_len].to_vec(), None, None);
         let (high, low) = prefix_path
             .to_base_select(context, &prefix_select)?
             .eval_value(context, &self.base, false)?;
@@ -145,6 +207,11 @@ impl PartSelectPath {
             (None, None)
         };
 
+        let range_part = select
+            .1
+            .as_ref()
+            .zip(select.0.last())
+            .map(|((op, width), lead)| (op, lead, width));
         let mut select = select.0.as_slice();
         if range_select.is_some() {
             select = &select[0..select.len() - 1];
@@ -162,6 +229,17 @@ impl PartSelectPath {
 
         for (i, x) in part_select.enumerate() {
             let has_sub_part = i != (len - 1);
+            let x = if !has_sub_part
+                && select.len() + usize::from(range_select.is_some()) > x.r#type.width.dims()
+                && (x.r#type.is_struct_union() || x.r#type.is_enum())
+            {
+                Cow::Owned(PartSelect {
+                    pos: x.pos,
+                    r#type: member_select_type(&x.r#type),
+                })
+            } else {
+                Cow::Borrowed(x)
+            };
             let dims = x.r#type.width.dims();
             let select_dims = select.len().min(dims);
             let remaining_dims = dims - select_dims;
@@ -258,6 +336,20 @@ impl PartSelectPath {
             // Bounds-check a bit-select range against the deepest member's
             // innermost dimension, the same modulo-wrap hazard as an index.
             if !has_sub_part
+                && let Some((op, lead, width)) = range_part
+                && !matches!(op, VarSelectOp::Colon)
+                && let Some(Some(size)) = remaining_width.first().copied()
+                && let Some(op_width) = range_op_width
+                && let Some(kind) = part_select_out_of_range(context, op, lead, op_width, size)
+            {
+                let mut range = lead.token_range();
+                range.set_end(width.token_range());
+                context.insert_error(AnalyzerError::invalid_select(&kind, &range, &[]));
+                return None;
+            }
+            if !has_sub_part
+                && let Some((op, _, _)) = range_part
+                && matches!(op, VarSelectOp::Colon)
                 && let Some((range_beg, range_end)) = &range_select
                 && let Some(Some(size)) = remaining_width.first().copied()
             {
@@ -319,6 +411,15 @@ impl PartSelectPath {
         }
 
         if let Some((pos, width, range_width)) = pos_width {
+            let limit = range_select
+                .as_ref()
+                .and_then(|_| {
+                    let mut pos = pos.clone();
+                    pos.eval_comptime(context, None);
+                    pos.eval_value(context)?.to_usize()
+                })
+                .and_then(|pos| pos.checked_add(width))
+                .filter(|limit| Some(*limit) < self.base.total_width());
             let single = width == 1;
             // `low +: select_width` keeps a dynamic base's width; `[beg:end]`
             // loses it in the simulator's dynamic-select folding.
@@ -408,13 +509,17 @@ impl PartSelectPath {
             end.eval_comptime(context, None);
 
             if single {
-                Some(VarSelect(vec![beg], None))
+                Some(VarSelect(vec![beg], None, None))
             } else if let Some(w) = select_width {
                 let w = Expression::create_value(Value::new(w as u64, 32, false), token);
-                Some(VarSelect(vec![end], Some((VarSelectOp::PlusColon, w))))
+                Some(VarSelect(
+                    vec![end],
+                    Some((VarSelectOp::PlusColon, w)),
+                    limit,
+                ))
             } else {
                 // Colon fallback: width unavailable, so constant bounds only.
-                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end))))
+                Some(VarSelect(vec![beg], Some((VarSelectOp::Colon, end)), None))
             }
         } else {
             None
@@ -448,6 +553,24 @@ fn repeatable_coordinate(expression: &Expression) -> bool {
         }
         _ => false,
     }
+}
+
+fn member_select_type(r#type: &Type) -> Type {
+    let mut r#type = r#type.clone();
+    if r#type.is_enum() {
+        r#type.flatten_struct_union_enum();
+    } else {
+        let mut dims = r#type.width.as_slice().to_vec();
+        dims.push(r#type.kind.width());
+        r#type.kind = if r#type.is_2state() {
+            TypeKind::Bit
+        } else {
+            TypeKind::Logic
+        };
+        r#type.signed = false;
+        r#type.set_concrete_width(Shape::new(dims));
+    }
+    r#type
 }
 
 fn const_usize(context: &mut Context, x: &Expression) -> Option<usize> {
@@ -494,6 +617,7 @@ impl ExpressionContext {
     }
 }
 
+/// Every expression node carries one, so the fields few nodes set are boxed.
 #[derive(Default, Debug)]
 pub struct Comptime {
     pub value: ValueVariant,
@@ -509,7 +633,7 @@ pub struct Comptime {
     /// when cloning metadata, which may be reused for a different expression.
     pub elaboration_const: Option<bool>,
     pub is_global: bool,
-    pub part_select: Option<PartSelectPath>,
+    pub part_select: Option<Box<PartSelectPath>>,
     /// Packed base-variable domain retained from the member path and the
     /// constant coordinates before this access's first dynamic coordinate.
     pub member_select_domain: Option<MemberSelectDomain>,
@@ -519,6 +643,9 @@ pub struct Comptime {
     /// Clock/reset kind of the member that `rebase_part_select` replaced by
     /// the base type. `None` for any other member.
     pub member_clock_reset: Option<TypeKind>,
+    /// Enum type resolved from a member-relative select before `to_base_select`
+    /// replaces it with a flat bit range.
+    pub member_enum: Option<Box<Type>>,
     pub clock_domain: ClockDomain,
     pub expr_context: ExpressionContext,
     pub evaluated: bool,
@@ -538,6 +665,7 @@ impl Clone for Comptime {
             member_select_domain: self.member_select_domain,
             member_signed: self.member_signed,
             member_clock_reset: self.member_clock_reset.clone(),
+            member_enum: self.member_enum.clone(),
             clock_domain: self.clock_domain,
             expr_context: self.expr_context,
             evaluated: self.evaluated,
@@ -636,7 +764,7 @@ impl Comptime {
 pub enum ValueVariant {
     Numeric(Value),
     NumericArray(Vec<Value>),
-    Type(Type),
+    Type(Box<Type>),
     #[default]
     Unknown,
 }
@@ -885,6 +1013,12 @@ impl Type {
         matches!(&self.kind, TypeKind::Enum(_))
     }
 
+    /// An enum that is not a packed array of it (`E`, `E [N]`), which takes
+    /// only a value of the same enum.
+    pub fn is_scalar_enum(&self) -> bool {
+        self.is_enum() && self.width.is_empty()
+    }
+
     pub fn is_interface(&self) -> bool {
         match &self.kind {
             TypeKind::Instance(_, kind) => *kind == InstanceKind::Interface,
@@ -1015,6 +1149,46 @@ impl Type {
         matches!(self.kind, TypeKind::Logic | TypeKind::Bit)
             && self.total_width().unwrap_or(1) == 1
             && self.array.is_empty()
+    }
+
+    /// When `self` is a packed array of enums (`E<N>`) and `select` indexes
+    /// every packed dimension without a range (`arr[i]`), returns the element's
+    /// enum kind so callers can restore scalar `Enum` after flattening.
+    pub fn selected_packed_enum(&self, select: &VarSelect) -> Option<Arc<TypeKindEnum>> {
+        if let TypeKind::Enum(enum_kind) = &self.kind
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() == self.width.dims()
+        {
+            Some(enum_kind.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Whether a write through `select` targets one element of a packed enum
+    /// array (`arr[i]`) or bits within it, which take only that enum.
+    pub fn writes_packed_enum_element(&self, select: &VarSelect) -> bool {
+        self.is_enum()
+            && !self.width.is_empty()
+            && select.1.is_none()
+            && select.0.len() >= self.width.dims()
+    }
+
+    /// Restore the enum type that flattening for a select dropped: the
+    /// element of a packed enum array, or else a selected enum member.
+    pub fn restore_selected_enum(
+        &mut self,
+        packed_element: Option<Arc<TypeKindEnum>>,
+        member: Option<&Type>,
+    ) {
+        if let Some(element) = packed_element {
+            self.kind = TypeKind::Enum(element);
+            self.set_concrete_width(Shape::default());
+        } else if let Some(member) = member {
+            self.kind = member.kind.clone();
+            self.set_concrete_width(member.width.clone());
+        }
     }
 
     /// Restore what a member read keeps from the member's own type after the
@@ -1839,7 +2013,7 @@ mod tests {
                 Expression::create_value(Value::new(end as u64, 32, false), token),
             )
         });
-        let select = VarSelect(expr, end);
+        let select = VarSelect(expr, end, None);
 
         let mut context = Context::default();
         let expr = path.to_base_select(&mut context, &select);

@@ -1,4 +1,6 @@
 use std::str::FromStr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::server::{
     Capability, MsgFromServer, MsgToServer, Server, ServerConfigItem, semantic_legend,
@@ -17,6 +19,8 @@ pub struct Backend {
     client: Client,
     rcv: Receiver<MsgFromServer>,
     snd: Sender<MsgToServer>,
+    register_file_watcher: AtomicBool,
+    workspace_root: Mutex<Option<Url>>,
 }
 
 impl Backend {
@@ -32,6 +36,8 @@ impl Backend {
             client,
             rcv: rx_from,
             snd: tx_to,
+            register_file_watcher: AtomicBool::new(false),
+            workspace_root: Mutex::new(None),
         }
     }
 
@@ -54,13 +60,31 @@ impl Backend {
 
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let register_file_watcher = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|files| files.dynamic_registration)
+            .unwrap_or(false);
+        self.register_file_watcher
+            .store(register_file_watcher, Ordering::Relaxed);
+        // Diagnostics wait for every queued project, and same-named projects
+        // conflict, so multiple folders are loaded only when a file is opened.
+        if let Some([folder]) = params.workspace_folders.as_deref() {
+            *self.workspace_root.lock().unwrap() = Some(folder.uri.clone());
+        }
         let capability: Capability = params.capabilities.into();
         self.send(MsgToServer::Initialize { capability }).await;
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::FULL,
+                text_document_sync: Some(TextDocumentSyncCapability::Options(
+                    TextDocumentSyncOptions {
+                        open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::FULL),
+                        ..Default::default()
+                    },
                 )),
                 workspace: Some(WorkspaceServerCapabilities {
                     workspace_folders: Some(WorkspaceFoldersServerCapabilities {
@@ -80,16 +104,7 @@ impl LanguageServer for Backend {
                                 },
                             }],
                         }),
-                        will_rename: Some(FileOperationRegistrationOptions {
-                            filters: vec![FileOperationFilter {
-                                scheme: Some("file".to_string()),
-                                pattern: FileOperationPattern {
-                                    glob: "**/*.veryl".to_string(),
-                                    matches: Some(FileOperationPatternKind::File),
-                                    options: None,
-                                },
-                            }],
-                        }),
+                        will_rename: None,
                         did_delete: None,
                         will_delete: Some(FileOperationRegistrationOptions {
                             filters: vec![FileOperationFilter {
@@ -146,6 +161,26 @@ impl LanguageServer for Backend {
         self.client
             .log_message(MessageType::INFO, "server initialized!")
             .await;
+        let root = self.workspace_root.lock().unwrap().take();
+        if let Some(url) = root {
+            self.send(MsgToServer::PreloadWorkspace { url }).await;
+        }
+        if self.register_file_watcher.load(Ordering::Relaxed) {
+            let options = DidChangeWatchedFilesRegistrationOptions {
+                watchers: vec![FileSystemWatcher {
+                    glob_pattern: GlobPattern::String("**/*.veryl".into()),
+                    kind: None,
+                }],
+            };
+            let _ = self
+                .client
+                .register_capability(vec![Registration {
+                    id: "veryl-source-files".into(),
+                    method: "workspace/didChangeWatchedFiles".into(),
+                    register_options: Some(serde_json::to_value(options).unwrap()),
+                }])
+                .await;
+        }
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -159,10 +194,6 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
-        self.client
-            .log_message(MessageType::INFO, "did_change")
-            .await;
-
         let url = params.text_document.uri;
         let text = std::mem::take(&mut params.content_changes[0].text);
         let version = params.text_document.version;
@@ -171,15 +202,20 @@ impl LanguageServer for Backend {
             .await;
     }
 
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.send(MsgToServer::DidClose {
+            url: params.text_document.uri,
+        })
+        .await;
+    }
+
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        for change in params.changes {
-            self.client
-                .log_message(
-                    MessageType::INFO,
-                    format!("did_change_watched_files: {change:?}"),
-                )
-                .await;
-        }
+        let urls = params
+            .changes
+            .into_iter()
+            .map(|change| change.uri)
+            .collect();
+        self.send(MsgToServer::DiskSourcesChanged(urls)).await;
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -192,32 +228,14 @@ impl LanguageServer for Backend {
         }
     }
 
-    async fn will_rename_files(&self, params: RenameFilesParams) -> Result<Option<WorkspaceEdit>> {
-        self.client
-            .log_message(MessageType::INFO, "will_rename_files")
-            .await;
-
-        for file in params.files {
-            if let Ok(url) = Url::from_str(file.old_uri.as_str()) {
-                self.send(MsgToServer::WillRenameFile { old_url: url })
-                    .await;
-            }
-        }
-        Ok(None)
-    }
-
     async fn did_rename_files(&self, params: RenameFilesParams) {
-        self.client
-            .log_message(MessageType::INFO, "did_rename_files")
-            .await;
-
-        // Currently it only triggers a background analysis, so no need to send all the uris.
-        for file in params.files {
-            if let Ok(url) = Url::from_str(file.old_uri.as_str()) {
-                self.send(MsgToServer::DidRenameFile { new_url: url }).await;
-                break;
-            }
-        }
+        let urls = params
+            .files
+            .into_iter()
+            .flat_map(|file| [file.old_uri, file.new_uri])
+            .filter_map(|uri| Url::from_str(&uri).ok())
+            .collect();
+        self.send(MsgToServer::DiskSourcesChanged(urls)).await;
     }
 
     async fn will_delete_files(&self, params: DeleteFilesParams) -> Result<Option<WorkspaceEdit>> {

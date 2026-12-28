@@ -797,9 +797,10 @@ fn node_count(expr: &ProtoExpression) -> usize {
 
 fn children(expr: &ProtoExpression) -> Box<dyn Iterator<Item = &ProtoExpression> + '_> {
     match expr {
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
-            Box::new(std::iter::once(x.as_ref()))
-        }
+        ProtoExpression::Unary { x, .. }
+        | ProtoExpression::Resize { x, .. }
+        | ProtoExpression::StringBytes { x, .. } => Box::new(std::iter::once(x.as_ref())),
+        ProtoExpression::String { op, .. } => Box::new(op.children()),
         ProtoExpression::Binary { x, y, .. } => Box::new([x.as_ref(), y.as_ref()].into_iter()),
         ProtoExpression::Ternary {
             cond,
@@ -816,7 +817,10 @@ fn children(expr: &ProtoExpression) -> Box<dyn Iterator<Item = &ProtoExpression>
 
 fn children_mut(expr: &mut ProtoExpression) -> Vec<&mut ProtoExpression> {
     match expr {
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => vec![x.as_mut()],
+        ProtoExpression::Unary { x, .. }
+        | ProtoExpression::Resize { x, .. }
+        | ProtoExpression::StringBytes { x, .. } => vec![x.as_mut()],
+        ProtoExpression::String { op, .. } => op.children_mut().collect(),
         ProtoExpression::Binary { x, y, .. } => vec![x.as_mut(), y.as_mut()],
         ProtoExpression::Ternary {
             cond,
@@ -1374,7 +1378,7 @@ mod tests {
         let indexed = ProtoExpression::Variable {
             var_offset: VarOffset::Comb(0x90),
             select: None,
-            dynamic_select: Some(crate::ir::expression::ProtoDynamicBitSelect {
+            dynamic_select: Some(Box::new(crate::ir::expression::ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(ProtoExpression::Variable {
@@ -1388,7 +1392,8 @@ mod tests {
                 elem_width: 1,
                 window: 1,
                 num_elements: 4,
-            }),
+                limit: None,
+            })),
             width: 1,
             var_full_width: 4,
             expr_context: ctx(1),

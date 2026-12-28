@@ -135,6 +135,19 @@ fn collect_reads_expr(e: &ProtoExpression, out: &mut Vec<(isize, ReadSel)>) {
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             collect_reads_expr(x, out)
         }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            collect_reads_expr(x, out);
+            if let Some(d) = dynamic_select {
+                collect_reads_expr(&d.index_expr, out);
+            }
+        }
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
+                collect_reads_expr(x, out);
+            }
+        }
         ProtoExpression::Binary { x, y, .. } => {
             collect_reads_expr(x, out);
             collect_reads_expr(y, out);
@@ -276,6 +289,19 @@ fn replace_sel_read(
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             replace_sel_read(x, off, sel, repl);
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            replace_sel_read(x, off, sel, repl);
+            if let Some(d) = dynamic_select {
+                replace_sel_read(&mut d.index_expr, off, sel, repl);
+            }
+        }
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
+                replace_sel_read(x, off, sel, repl);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             replace_sel_read(x, off, sel, repl);
@@ -457,6 +483,19 @@ fn count_reads(e: &ProtoExpression, off: isize, full: &mut usize, other: &mut us
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             count_reads(x, off, full, other)
         }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            count_reads(x, off, full, other);
+            if let Some(d) = dynamic_select {
+                count_reads(&d.index_expr, off, full, other);
+            }
+        }
+        ProtoExpression::String { op, .. } => {
+            for x in op.children() {
+                count_reads(x, off, full, other);
+            }
+        }
         ProtoExpression::Binary { x, y, .. } => {
             count_reads(x, off, full, other);
             count_reads(y, off, full, other);
@@ -560,6 +599,19 @@ fn replace_read(e: &mut ProtoExpression, off: isize, repl: &mut Option<ProtoExpr
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             replace_read(x, off, repl);
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            replace_read(x, off, repl);
+            if let Some(d) = dynamic_select {
+                replace_read(&mut d.index_expr, off, repl);
+            }
+        }
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
+                replace_read(x, off, repl);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             replace_read(x, off, repl);
@@ -756,6 +808,19 @@ fn replace_all_reads(e: &mut ProtoExpression, off: isize, template: &ProtoExpres
         }
         ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => {
             nrep += replace_all_reads(x, off, template)
+        }
+        ProtoExpression::StringBytes {
+            x, dynamic_select, ..
+        } => {
+            nrep += replace_all_reads(x, off, template);
+            if let Some(d) = dynamic_select {
+                nrep += replace_all_reads(&mut d.index_expr, off, template);
+            }
+        }
+        ProtoExpression::String { op, .. } => {
+            for x in op.children_mut() {
+                nrep += replace_all_reads(x, off, template);
+            }
         }
         ProtoExpression::Binary { x, y, .. } => {
             nrep += replace_all_reads(x, off, template);
@@ -2240,7 +2305,7 @@ mod tests {
         use crate::ir::statement::{ProtoForBound, ProtoForRange, ProtoForStatement};
         let stmts = vec![
             assign(0x0, 8, var(0x100, 8)),
-            ProtoStatement::For(ProtoForStatement {
+            ProtoStatement::For(Box::new(ProtoForStatement {
                 var_offset: VarOffset::Comb(0x50),
                 var_width: 32,
                 var_native_bytes: 4,
@@ -2253,7 +2318,7 @@ mod tests {
                     step: 1,
                 },
                 body: vec![assign(0x8, 8, var(0x0, 8))],
-            }),
+            })),
         ];
         assert_eq!(run(stmts).len(), 2);
     }
@@ -3086,14 +3151,15 @@ mod tests {
     fn keeps_a_field_def_also_read_inside_a_runtime_bit_index() {
         let mut arr = dyn_read(0x110, 3);
         if let ProtoExpression::DynamicVariable { dynamic_select, .. } = &mut arr {
-            *dynamic_select = Some(crate::ir::expression::ProtoDynamicBitSelect {
+            *dynamic_select = Some(Box::new(crate::ir::expression::ProtoDynamicBitSelect {
                 low_adjust: 0,
                 row_elements: None,
                 index_expr: Box::new(var_sel(0x0, 3, 0, 4, false)),
                 elem_width: 1,
                 window: 1,
                 num_elements: 8,
-            });
+                limit: None,
+            }));
         }
         let hidden = assign(0x10, 1, arr);
         assert_eq!(
@@ -3205,19 +3271,20 @@ mod tests {
         // An event dynamically writes the whole array: re-running the comb
         // def every settle is what clobbers the event's value, so the
         // middle element's def must stay.
-        let ev_write = ProtoStatement::AssignDynamic(crate::ir::ProtoAssignDynamicStatement {
-            dst_base: VarOffset::Comb(0x0),
-            dst_stride: 8,
-            dst_num_elements: 3,
-            dst_index_expr: var(0x300, 1),
-            dst_width: 8,
-            select: None,
-            dynamic_select: None,
-            rhs_select: None,
-            expr: var(0x308, 8),
-            dst_ff_current_base_offset: 0,
-            comb_direct: false,
-        });
+        let ev_write =
+            ProtoStatement::AssignDynamic(Box::new(crate::ir::ProtoAssignDynamicStatement {
+                dst_base: VarOffset::Comb(0x0),
+                dst_stride: 8,
+                dst_num_elements: 3,
+                dst_index_expr: var(0x300, 1),
+                dst_width: 8,
+                select: None,
+                dynamic_select: None,
+                rhs_select: None,
+                expr: var(0x308, 8),
+                dst_ff_current_base_offset: 0,
+                comb_direct: false,
+            }));
         let stmts = vec![
             assign(0x8, 8, var(0x100, 8)),
             assign(0x20, 8, var(0x8, 8)),
